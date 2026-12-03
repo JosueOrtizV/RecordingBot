@@ -77,7 +77,7 @@ jobs:
               if echo "$CHANGED_FILES" | grep -q "^scheduler/"; then
                 SERVICES="$SERVICES scheduler"
               fi
-              if echo "$CHANGED_FILES" | grep -q "^meeting-bot/Dockerfile\.chrome-cdp\|^meeting-bot/scripts/start-chrome-cdp\.sh"; then
+              if echo "$CHANGED_FILES" | grep -q "^meeting-bot/Dockerfile\.chrome-cdp\|^meeting-bot/scripts/start-chrome-cdp\.sh\|^meeting-bot/scripts/chrome-audio-daemon\.py\|^docker-compose\.yml"; then
                 SERVICES="$SERVICES chrome-cdp"
               fi
               if echo "$CHANGED_FILES" | grep -q "^meeting-bot/"; then

@@ -17,8 +17,10 @@ import { getRecordingMimeTypesForExtension } from '../lib/recording';
 import { getGoogleMeetDisplayName } from '../util/googleMeetDisplayName';
 import { CaptionTask } from '../tasks/CaptionTask';
 import { activeBotRegistry } from '../lib/activeBots';
+import path from 'path';
 import { notifyRecordingStarted, notifyRecordingStatusChange } from '../services/notificationService';
 import { chromeSlotManager, ChromeSlot } from '../lib/chromeSlotManager';
+import { RemotePulseAudioRecorder } from '../lib/remotePulseAudioRecorder';
 
 export class GoogleMeetBot extends MeetBotBase {
   private _logger: Logger;
@@ -29,6 +31,23 @@ export class GoogleMeetBot extends MeetBotBase {
   private currentEventId?: string;
   private waitingPromise: WaitPromise | null = null;
   private currentSlot?: ChromeSlot;
+  private audioRecorder: RemotePulseAudioRecorder | null = null;
+  private activeCaptionTask: CaptionTask | null = null;
+  private pauseStartedAtMs?: number;
+  private totalPausedMs: number = 0;
+
+  private trackPausedState(paused: boolean): void {
+    if (paused) {
+      if (!this.pauseStartedAtMs) {
+        this.pauseStartedAtMs = Date.now();
+      }
+      this.activeCaptionTask?.pause();
+    } else if (this.pauseStartedAtMs) {
+      this.totalPausedMs += Math.max(0, Date.now() - this.pauseStartedAtMs);
+      this.pauseStartedAtMs = undefined;
+      this.activeCaptionTask?.resume();
+    }
+  }
 
   constructor(logger: Logger, correlationId: string) {
     super();
@@ -90,6 +109,12 @@ export class GoogleMeetBot extends MeetBotBase {
     }
 
     this.isPaused = true;
+    this.trackPausedState(true);
+    if (this.audioRecorder) {
+      await this.audioRecorder.pause().catch((err) => {
+        this._logger.warn('[GoogleMeetBot]: Failed to pause audioRecorder:', err);
+      });
+    }
     return {
       success: true,
       message: 'Grabación pausada.',
@@ -112,6 +137,12 @@ export class GoogleMeetBot extends MeetBotBase {
     }
 
     this.isPaused = false;
+    this.trackPausedState(false);
+    if (this.audioRecorder) {
+      await this.audioRecorder.resume().catch((err) => {
+        this._logger.warn('[GoogleMeetBot]: Failed to resume audioRecorder:', err);
+      });
+    }
     return {
       success: true,
       message: 'Grabación reanudada.',
@@ -194,6 +225,11 @@ export class GoogleMeetBot extends MeetBotBase {
 
       throw error;
     } finally {
+      if (this.audioRecorder) {
+        await this.audioRecorder.stop(true).catch(() => {});
+        this.audioRecorder = null;
+      }
+
       if (this.currentSlot) {
         chromeSlotManager.releaseSlot(this.currentSlot);
         this._logger.info('[GoogleMeetBot]: Released Chrome CDP slot', {
@@ -240,7 +276,7 @@ export class GoogleMeetBot extends MeetBotBase {
     await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
 
     const nameInputSelector = 'input[type="text"]';
-    const clickContinueWithoutDevicesIfPresent = async (timeout = 5000) => {
+    const clickContinueWithoutDevicesIfPresent = async (timeout = 3000) => {
       const continueWithoutDevicesButton = this.page
         .locator('button')
         .filter({
@@ -251,22 +287,72 @@ export class GoogleMeetBot extends MeetBotBase {
       const hasContinuePrompt = await continueWithoutDevicesButton.isVisible({ timeout }).catch(() => false);
       if (hasContinuePrompt) {
         this._logger.info('Clicking Continue without microphone and camera button...');
-        await continueWithoutDevicesButton.click();
+        await continueWithoutDevicesButton.click().catch(() => {});
         return true;
       }
 
       return false;
     };
 
-    const waitForPreJoinReady = async () => {
-      await clickContinueWithoutDevicesIfPresent();
-      await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 15000 });
+    const clickContinueAsGuestIfPresent = async () => {
+      const clicked = await this.page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+        const guestBtn = btns.find((el) => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          const txt = (el as HTMLElement).innerText || el.textContent || '';
+          return /Continuar como invitado|Continue as guest|Als Gast fortfahren/i.test(txt);
+        }) as HTMLElement | undefined;
+        if (guestBtn) {
+          guestBtn.click();
+          return true;
+        }
+        return false;
+      }).catch(() => false);
+
+      if (clicked) {
+        this._logger.info('Clicked "Continue as guest / Continuar como invitado" button...');
+      }
+      return clicked;
+    };
+
+    const waitForPreJoinReady = async (timeoutMs = 25000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await clickContinueWithoutDevicesIfPresent(500);
+        const clickedGuest = await clickContinueAsGuestIfPresent();
+        if (clickedGuest) {
+          await this.page.waitForTimeout(800);
+        }
+
+        const state = await this.page.evaluate(() => {
+          const bodyTxt = document.body?.innerText || '';
+          const blocked =
+            bodyTxt.includes('No puedes unirte a esta videollamada') ||
+            bodyTxt.includes("You can't join this video call") ||
+            bodyTxt.includes('Volviendo a la pantalla principal') ||
+            bodyTxt.includes('Returning to home screen');
+          if (blocked) return { blocked: true, nameVisible: false };
+          const inp = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+          if (!inp) return { blocked: false, nameVisible: false };
+          const rect = inp.getBoundingClientRect();
+          const stillPreparing = /Preparando la llamada|Getting ready/i.test(bodyTxt);
+          return { blocked: false, nameVisible: rect.width > 0 && rect.height > 0 && !stillPreparing };
+        }).catch(() => ({ blocked: false, nameVisible: false }));
+
+        if (state.blocked || state.nameVisible) {
+          return;
+        }
+        await this.page.waitForTimeout(700);
+      }
+
+      await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 5000 });
     };
 
     try {
-      await waitForPreJoinReady();
+      await waitForPreJoinReady(25000);
     } catch (dismissError) {
-      this._logger.info('Continue without microphone and camera button is probably missing!...');
+      this._logger.info('Pre-join name input not ready yet, will check/retry...');
     }
 
     const verifyItIsOnGoogleMeetPage = async (): Promise<'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null> => {
@@ -363,6 +449,7 @@ export class GoogleMeetBot extends MeetBotBase {
               await waitForPreJoinReady().catch(() => {});
             }
 
+            await waitForPreJoinReady(20000);
             await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 10000 });
           },
           this._logger,
@@ -1005,8 +1092,12 @@ Comandos de chat disponibles:
     const waitingPromise: WaitPromise = getWaitingPromise(processingTime + duration);
     this.waitingPromise = waitingPromise;
 
+    this.pauseStartedAtMs = undefined;
+    this.totalPausedMs = 0;
+
     // Start Closed Captions extractor with meeting title for formatted headers
     const captionTask = new CaptionTask(this.page, this._logger, this.slightlySecretId, meetingTitle);
+    this.activeCaptionTask = captionTask;
     try {
       await captionTask.start();
     } catch (captionErr) {
@@ -1056,6 +1147,7 @@ Comandos de chat disponibles:
       try {
         if (typeof timestampMs === 'number' && timestampMs > 0) {
           const startedAt = new Date(timestampMs);
+          captionTask.setRecordingStartedAt(timestampMs);
           if (uploader.setRecordingStartedAt) {
             uploader.setRecordingStartedAt(startedAt);
           }
@@ -1069,12 +1161,20 @@ Comandos de chat disponibles:
     await this.page.exposeFunction('screenAppMeetPaused', (slightlySecretId: string) => {
       if (slightlySecretId !== this.slightlySecretId) return;
       this.isPaused = true;
+      this.trackPausedState(true);
+      this.audioRecorder?.pause().catch((err) => {
+        this._logger.warn('[GoogleMeetBot]: Failed to pause audioRecorder from in-page event:', err);
+      });
       this._logger.info('[GoogleMeetBot]: In-page recording paused event received.');
     });
 
     await this.page.exposeFunction('screenAppMeetResumed', (slightlySecretId: string) => {
       if (slightlySecretId !== this.slightlySecretId) return;
       this.isPaused = false;
+      this.trackPausedState(false);
+      this.audioRecorder?.resume().catch((err) => {
+        this._logger.warn('[GoogleMeetBot]: Failed to resume audioRecorder from in-page event:', err);
+      });
       this._logger.info('[GoogleMeetBot]: In-page recording resumed event received.');
     });
 
@@ -1104,10 +1204,39 @@ Comandos de chat disponibles:
 
     const { mimeTypes } = getRecordingMimeTypesForExtension(config.uploaderFileExtension, isAudioOnly);
 
+    let skipBrowserCapture = false;
+    if (isAudioOnly && this.currentSlot?.cdpUrl && this.currentSlot?.pulseSink && uploader.getAudioTempFilePath) {
+      try {
+        const cdpHost = new URL(this.currentSlot.cdpUrl).hostname;
+        const daemonUrl = process.env.CHROME_AUDIO_DAEMON_URL || `http://${cdpHost}:4714`;
+        const tempFolder = path.join(process.cwd(), 'dist', '_tempvideo');
+        const audioBasePath = uploader.getAudioTempFilePath();
+        const recorder = new RemotePulseAudioRecorder({
+          daemonUrl,
+          sessionId: `${botId || this.slightlySecretId}-${this._correlationId}`,
+          pulseSink: this.currentSlot.pulseSink,
+          baseOutputPath: audioBasePath,
+          tempFolder,
+          logger: this._logger,
+        });
+        await recorder.start();
+        this.audioRecorder = recorder;
+        skipBrowserCapture = true;
+        this._logger.info('[GoogleMeetBot]: Audio-only Candidate C PulseAudio capture active (skipping getDisplayMedia).', {
+          pulseSink: this.currentSlot.pulseSink,
+          daemonUrl,
+        });
+      } catch (paErr) {
+        this._logger.error('[GoogleMeetBot]: Failed to start Candidate C PulseAudio daemon; falling back to getDisplayMedia:', paErr);
+        this.audioRecorder = null;
+        skipBrowserCapture = false;
+      }
+    }
+
     // Inject the MediaRecorder code into the browser context using page.evaluate
     await this.page.evaluate(
-      async ({ teamId, duration, inactivityLimit, loneParticipantExitDelayMs, userId, slightlySecretId, activateInactivityDetectionAfter, activateInactivityDetectionAfterMinutes, mimeTypes, recordingMode }:
-      { teamId:string, userId: string, duration: number, inactivityLimit: number, loneParticipantExitDelayMs: number, slightlySecretId: string, activateInactivityDetectionAfter: string, activateInactivityDetectionAfterMinutes: number, mimeTypes: string[], recordingMode?: string }) => {
+      async ({ teamId, duration, inactivityLimit, loneParticipantExitDelayMs, userId, slightlySecretId, activateInactivityDetectionAfter, activateInactivityDetectionAfterMinutes, mimeTypes, recordingMode, skipBrowserCapture }:
+      { teamId:string, userId: string, duration: number, inactivityLimit: number, loneParticipantExitDelayMs: number, slightlySecretId: string, activateInactivityDetectionAfter: string, activateInactivityDetectionAfterMinutes: number, mimeTypes: string[], recordingMode?: string, skipBrowserCapture: boolean }) => {
         let timeoutId: NodeJS.Timeout;
         let inactivitySilenceDetectionTimeout: NodeJS.Timeout;
         let isOnValidGoogleMeetPageInterval: NodeJS.Timeout;
@@ -1164,7 +1293,7 @@ Comandos de chat disponibles:
             });
           };
 
-          if (!isTranscriptOnlyMode) {
+          if (!isTranscriptOnlyMode && !skipBrowserCapture) {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
               console.error('MediaDevices or getDisplayMedia not supported in this browser.');
               return;
@@ -1241,6 +1370,8 @@ Comandos de chat disponibles:
             // Start recording with 2-second intervals
             const chunkDuration = 2000;
             mediaRecorder.start(chunkDuration);
+          } else if (skipBrowserCapture) {
+            console.log('[MeetBot]: Audio-only mode using PulseAudio Candidate C capture (no getDisplayMedia).');
           } else {
             console.log('[MeetBot]: Transcript-only mode: MediaRecorder not started.');
           }
@@ -1792,7 +1923,8 @@ Comandos de chat disponibles:
         activateInactivityDetectionAfterMinutes: config.activateInactivityDetectionAfter,
         activateInactivityDetectionAfter: new Date(new Date().getTime() + config.activateInactivityDetectionAfter * 60 * 1000).toISOString(),
         mimeTypes,
-        recordingMode
+        recordingMode,
+        skipBrowserCapture,
       }
     );
 
@@ -1807,6 +1939,23 @@ Comandos de chat disponibles:
 
     // Wait until recording is signaled to stop (by max duration, alone detection, silence, or manual /bot leave)
     await waitingPromise.promise;
+
+    this.trackPausedState(false);
+    this.activeCaptionTask = null;
+    if (uploader.setPausedDurationMs) {
+      uploader.setPausedDurationMs(this.totalPausedMs);
+    }
+
+    if (this.audioRecorder) {
+      const recordedWavPath = await this.audioRecorder.stop(this.isCancelledWithoutSave).catch((err) => {
+        this._logger.error('[GoogleMeetBot]: Failed stopping Candidate C audioRecorder:', err);
+        return null;
+      });
+      this.audioRecorder = null;
+      if (!this.isCancelledWithoutSave && recordedWavPath && uploader.setAudioRecording) {
+        uploader.setAudioRecording(recordedWavPath, 0);
+      }
+    }
 
     const targetStatusId = botId ?? eventId ?? userId;
     if (targetStatusId && !this.isCancelledWithoutSave) {

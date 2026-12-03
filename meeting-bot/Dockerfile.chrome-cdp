@@ -34,6 +34,7 @@ RUN apt-get update && \
     nginx \
     procps \
     pulseaudio \
+    python3 \
     wget \
     xdg-utils \
     xvfb && \
@@ -51,11 +52,12 @@ RUN groupadd -g 1001 chrome && \
   chmod 700 /run/user/1001
 
 COPY --chown=chrome:chrome scripts/start-chrome-cdp.sh /usr/local/bin/start-chrome-cdp
-RUN chmod +x /usr/local/bin/start-chrome-cdp
+COPY --chown=chrome:chrome scripts/chrome-audio-daemon.py /usr/local/bin/chrome-audio-daemon.py
+RUN chmod +x /usr/local/bin/start-chrome-cdp /usr/local/bin/chrome-audio-daemon.py
 
 USER chrome
 ENV XDG_RUNTIME_DIR=/run/user/1001
-EXPOSE 9222 9223 9224 9225 4713
+EXPOSE 9222 9223 9224 9225 4713 4714
 
 ENTRYPOINT ["dumb-init", "--"]
 CMD ["start-chrome-cdp"]

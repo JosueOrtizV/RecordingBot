@@ -10,23 +10,37 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    deploy:
+      resources:
+        limits:
+          cpus: '0.75'
+          memory: 512M
+          pids: 100
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-recordingbot} -d ${POSTGRES_DB:-recordingbot}"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
     networks:
       - recordingbot_net
 
   redis:
     image: redis:7-alpine
     container_name: recordingbot-redis-1
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    deploy:
+      resources:
+        limits:
+          cpus: '0.50'
+          memory: 256M
+          pids: 64
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -36,21 +50,32 @@ services:
   chrome-cdp:
     platform: linux/amd64
     container_name: recordingbot-chrome-cdp-1
+    init: true
     build:
       context: ./meeting-bot
       dockerfile: Dockerfile.chrome-cdp
-    shm_size: "2gb"
+    shm_size: "1gb"
     environment:
       - TZ=${TIMEZONE:-America/Mexico_City}
     expose:
       - "9223"
       - "9225"
       - "4713"
+      - "4714"
+    volumes:
+      - ./recordings:/shared_recordings
+    deploy:
+      resources:
+        limits:
+          cpus: '1.75'
+          memory: 2048M
+          pids: 450
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9223/json/version"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9223/json/version && curl -fsS http://127.0.0.1:4714/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 5
     restart: unless-stopped
     networks:
       - recordingbot_net
@@ -58,6 +83,7 @@ services:
   meeting-bot:
     platform: linux/amd64
     container_name: recordingbot-meeting-bot-1
+    init: true
     build:
       context: ./meeting-bot
       dockerfile: Dockerfile.production
@@ -80,6 +106,18 @@ services:
       - ./recordings:/usr/src/app/dist/_tempvideo
       - ./whisper-env:/app/whisper-env:ro
       - ./scripts:/app/scripts:ro
+    deploy:
+      resources:
+        limits:
+          cpus: '1.50'
+          memory: 1536M
+          pids: 250
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 35s
+      retries: 3
     depends_on:
       redis:
         condition: service_healthy
@@ -91,6 +129,7 @@ services:
 
   scheduler:
     container_name: recordingbot-scheduler-1
+    init: true
     build:
       context: ./scheduler
       dockerfile: Dockerfile
@@ -109,6 +148,12 @@ services:
     volumes:
       - ./credentials.json:/app/credentials.json:ro
       - ./token.json:/app/token.json
+    deploy:
+      resources:
+        limits:
+          cpus: '0.50'
+          memory: 256M
+          pids: 64
     depends_on:
       postgres:
         condition: service_healthy
@@ -122,6 +167,7 @@ services:
 
   dashboard-api:
     container_name: recordingbot-dashboard-api
+    init: true
     build:
       context: ./dashboard-api
       dockerfile: Dockerfile
@@ -142,6 +188,12 @@ services:
       - MAX_CONCURRENT_JOBS=${MAX_CONCURRENT_JOBS:-2}
     volumes:
       - ./credentials.json:/app/credentials.json:ro
+    deploy:
+      resources:
+        limits:
+          cpus: '0.75'
+          memory: 512M
+          pids: 100
     depends_on:
       postgres:
         condition: service_healthy
@@ -157,6 +209,12 @@ services:
     build:
       context: ./dashboard-frontend
       dockerfile: Dockerfile
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+          pids: 64
     restart: unless-stopped
     depends_on:
       - dashboard-api

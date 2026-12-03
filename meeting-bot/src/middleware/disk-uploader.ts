@@ -1,3 +1,4 @@
+import axios from 'axios';
 import { Logger } from 'winston';
 import {
   createPartUploadUrl,
@@ -53,6 +54,7 @@ export interface IUploader {
   saveTranscript(content: string): Promise<void>;
   setRecordingDuration(durationSeconds: number): void;
   setRecordingStartedAt?(startedAt: Date): void;
+  setPausedDurationMs?(pausedMs: number): void;
   setAudioRecording?(audioFilePath: string, offsetSeconds: number): void;
   getAudioTempFilePath?(): string;
   discard(): Promise<void>;
@@ -457,6 +459,7 @@ class DiskUploader implements IUploader {
   }
 
   private _recordingStartedAt?: Date;
+  private _pausedDurationMs: number = 0;
 
   public setRecordingStartedAt(startedAt: Date): void {
     this._recordingStartedAt = startedAt;
@@ -465,6 +468,10 @@ class DiskUploader implements IUploader {
       userId: this._userId,
       teamId: this._teamId,
     });
+  }
+
+  public setPausedDurationMs(pausedMs: number): void {
+    this._pausedDurationMs = Math.max(0, pausedMs);
   }
 
   private audioFilePath?: string;
@@ -666,6 +673,8 @@ class DiskUploader implements IUploader {
       // Check fallback audio part files
       const baseNoExt = DiskUploader.getFilePath(this._userId, this._tempFileId, '');
       const possibleFallbacks = [
+        `${baseNoExt}.audio.wav`,
+        `${baseNoExt}.audio.part0.wav`,
         `${baseNoExt}.audio.aac`,
         `${baseNoExt}.audio.part0.aac`,
       ];
@@ -1018,6 +1027,11 @@ class DiskUploader implements IUploader {
         this._logger.info(`[QualityControl]: Recording duration: ${formatDuration.toFixed(2)}s, Audio duration: ${audioDuration.toFixed(2)}s, Audio continuity: ${ratio.toFixed(1)}%`);
         if (ratio < 98) {
           this._logger.warn(`[QualityControl]: Audio continuity warning: only ${ratio.toFixed(1)}% of duration contains audio packets!`);
+          if (formatDuration >= 30 && ratio < 90) {
+            await this.sendQualityControlTelegramAlert(
+              `Video/audio continuity anomaly: ${ratio.toFixed(1)}% (${audioDuration.toFixed(1)}s / ${formatDuration.toFixed(1)}s)`
+            );
+          }
         }
       } catch (qcErr) {
         this._logger.warn('[QualityControl]: Could not run QC probe:', qcErr);
@@ -1027,6 +1041,109 @@ class DiskUploader implements IUploader {
         await fs.promises.unlink(outputPath);
       } catch {}
       throw err;
+    }
+  }
+
+  private async sendQualityControlTelegramAlert(summary: string): Promise<void> {
+    const token = process.env.TELEGRAM_BOT_TOKEN;
+    const chatId = process.env.TELEGRAM_CHAT_ID;
+    if (!token || !chatId) return;
+
+    const text = [
+      '⚠️ RecordingBot [QualityControl] Alerta de Audio',
+      `• Bot/Recording: ${this._botId || this._tempFileId}`,
+      `• Meeting: ${this._meetingLink || 'N/A'}`,
+      `• Modo: ${this._recordingMode}`,
+      `• Detalle: ${summary}`,
+    ].join('\n');
+
+    try {
+      await axios.post(
+        `https://api.telegram.org/bot${token}/sendMessage`,
+        { chat_id: chatId, text },
+        { timeout: 8000 }
+      );
+      this._logger.info('[QualityControl]: Sent Telegram alert for audio anomaly.');
+    } catch (tgErr) {
+      this._logger.warn('[QualityControl]: Failed to send Telegram alert:', tgErr);
+    }
+  }
+
+  private async runAudioQualityControl(filePath: string, expectedWallDurationSec?: number): Promise<void> {
+    if (!filePath || !fs.existsSync(filePath)) {
+      const msg = `Final audio file missing: ${filePath}`;
+      this._logger.error(`[QualityControl]: ${msg}`);
+      await this.sendQualityControlTelegramAlert(msg);
+      return;
+    }
+
+    try {
+      const { stdout: probeOut } = await execFileAsync('ffprobe', [
+        '-v', 'error',
+        '-show_entries', 'format=duration,bit_rate,size:stream=codec_type,codec_name,sample_rate,channels,duration',
+        '-of', 'json',
+        filePath,
+      ], { maxBuffer: 2 * 1024 * 1024 });
+
+      const probeData = JSON.parse(probeOut || '{}');
+      const formatDuration = parseFloat(probeData.format?.duration || '0');
+      const audioStream = probeData.streams?.find((s: any) => s.codec_type === 'audio');
+      const streamDuration = parseFloat(audioStream?.duration || formatDuration.toString() || '0');
+      const sampleRate = audioStream?.sample_rate || 'unknown';
+      const channels = audioStream?.channels || 0;
+      const bitRate = parseInt(probeData.format?.bit_rate || '0', 10);
+
+      let meanVolumeDb: number | null = null;
+      let maxVolumeDb: number | null = null;
+      try {
+        const res = await execFileAsync('ffmpeg', [
+          '-v', 'info',
+          '-i', filePath,
+          '-af', 'volumedetect',
+          '-f', 'null',
+          '-',
+        ], { maxBuffer: 4 * 1024 * 1024 });
+        const stderr = (res.stderr || '') + (res.stdout || '');
+        const meanMatch = stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+        const maxMatch = stderr.match(/max_volume:\s*([-\d.]+)\s*dB/);
+        if (meanMatch) meanVolumeDb = parseFloat(meanMatch[1]);
+        if (maxMatch) maxVolumeDb = parseFloat(maxMatch[1]);
+      } catch (volErr: any) {
+        const stderr = volErr?.stderr || '';
+        const meanMatch = stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+        const maxMatch = stderr.match(/max_volume:\s*([-\d.]+)\s*dB/);
+        if (meanMatch) meanVolumeDb = parseFloat(meanMatch[1]);
+        if (maxMatch) maxVolumeDb = parseFloat(maxMatch[1]);
+      }
+
+      const ratio = expectedWallDurationSec && expectedWallDurationSec > 0
+        ? streamDuration / expectedWallDurationSec
+        : 1;
+
+      this._logger.info(
+        `[QualityControl]: Audio QC probe: fileDuration=${formatDuration.toFixed(2)}s, streamDuration=${streamDuration.toFixed(2)}s, expectedWall=${expectedWallDurationSec ? expectedWallDurationSec.toFixed(2) + 's' : 'N/A'}, ratio=${(ratio * 100).toFixed(2)}%, codec=${audioStream?.codec_name || 'none'}, sr=${sampleRate}, ch=${channels}, bitrate=${bitRate}, meanVol=${meanVolumeDb ?? 'N/A'}dB, maxVol=${maxVolumeDb ?? 'N/A'}dB`
+      );
+
+      const issues: string[] = [];
+      if (!audioStream || !Number.isFinite(streamDuration) || streamDuration <= 0) {
+        issues.push(`No valid audio stream (duration=${streamDuration}s)`);
+      }
+      if (expectedWallDurationSec && expectedWallDurationSec >= 30) {
+        if (ratio < 0.90 || ratio > 1.05) {
+          issues.push(`Duration mismatch: ${(ratio * 100).toFixed(1)}% (${streamDuration.toFixed(1)}s vs wall ${expectedWallDurationSec.toFixed(1)}s)`);
+        }
+        if (maxVolumeDb !== null && maxVolumeDb < -65) {
+          issues.push(`Audio appears completely silent (maxVol=${maxVolumeDb}dB, meanVol=${meanVolumeDb}dB)`);
+        }
+      }
+
+      if (issues.length > 0) {
+        const detail = issues.join(' | ');
+        this._logger.error(`[QualityControl]: Audio anomaly detected! ${detail}`);
+        await this.sendQualityControlTelegramAlert(detail);
+      }
+    } catch (qcErr) {
+      this._logger.warn('[QualityControl]: Audio QC probe failed:', qcErr);
     }
   }
 
@@ -1073,6 +1190,7 @@ class DiskUploader implements IUploader {
   }
 
   private async finalizeDiskWriting() {
+    const finalizeStartedAtMs = Date.now();
     try {
       await this.waitForWritingFlag();
 
@@ -1094,6 +1212,8 @@ class DiskUploader implements IUploader {
         if (!this.audioFilePath || !fs.existsSync(this.audioFilePath) || fs.statSync(this.audioFilePath).size === 0) {
           const baseNoExt = DiskUploader.getFilePath(this._userId, this._tempFileId, '');
           const possibleFallbacks = [
+            `${baseNoExt}.audio.wav`,
+            `${baseNoExt}.audio.part0.wav`,
             `${baseNoExt}.audio.aac`,
             `${baseNoExt}.audio.part0.aac`,
           ];
@@ -1166,6 +1286,14 @@ class DiskUploader implements IUploader {
       }
 
       const activeFilePath = DiskUploader.getFilePath(this._userId, this._tempFileId, this.fileExtension);
+
+      const expectedWallDurationSec = this._recordingStartedAt
+        ? Math.max(0, (finalizeStartedAtMs - this._recordingStartedAt.getTime() - this._pausedDurationMs) / 1000)
+        : this.recordingDuration;
+
+      if (this._recordingMode === 'audio') {
+        await this.runAudioQualityControl(activeFilePath, expectedWallDurationSec);
+      }
 
       if (!this.recordingDuration && this.firstChunkReceivedAt) {
         const elapsedSeconds = Math.round((Date.now() - this.firstChunkReceivedAt) / 1000);

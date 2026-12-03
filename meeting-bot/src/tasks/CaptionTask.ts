@@ -8,12 +8,50 @@ export class CaptionTask {
   private secretId: string;
   private formatter: TranscriptFormatter;
   private isCapturing = false;
+  private recordingStartedAtMs?: number;
+  private pausedAtMs?: number;
+  private totalPausedMs = 0;
 
   constructor(page: Page, logger: Logger, secretId: string, meetingTitle?: string) {
     this.page = page;
     this.logger = logger;
     this.secretId = secretId;
     this.formatter = new TranscriptFormatter(meetingTitle);
+  }
+
+  setRecordingStartedAt(startedAtMs: number): void {
+    this.recordingStartedAtMs = startedAtMs;
+  }
+
+  pause(): void {
+    if (!this.pausedAtMs) {
+      this.pausedAtMs = Date.now();
+    }
+  }
+
+  resume(): void {
+    if (this.pausedAtMs) {
+      this.totalPausedMs += Math.max(0, Date.now() - this.pausedAtMs);
+      this.pausedAtMs = undefined;
+    }
+  }
+
+  private getEffectiveTimestamp(): string {
+    const activePauseMs = this.pausedAtMs ? Math.max(0, Date.now() - this.pausedAtMs) : 0;
+    const pausedMs = this.totalPausedMs + activePauseMs;
+    // Compensate ~2s live-caption ASR display lag and remove paused intervals so timestamps
+    // stay aligned with the recorded MP3 timeline even across pause/resume.
+    const rawAdjustedMs = Date.now() - pausedMs - 2000;
+    const effectiveMs = this.recordingStartedAtMs
+      ? Math.max(this.recordingStartedAtMs, rawAdjustedMs)
+      : rawAdjustedMs;
+    return new Date(effectiveMs).toLocaleTimeString('en-GB', {
+      timeZone: process.env.TZ || 'America/Mexico_City',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
   }
 
   private async ensureCaptionsEnabled(): Promise<boolean> {
@@ -157,9 +195,9 @@ export class CaptionTask {
     this.logger.info('[CaptionTask]: Initializing Closed Captions extractor for Google Meet (Spanish)...');
 
     // Expose Node.js receiver to browser context
-    await this.page.exposeFunction('__meetBotRecordCaption', (secretId: string, timestamp: string, speaker: string, text: string, elementId: string) => {
+    await this.page.exposeFunction('__meetBotRecordCaption', (secretId: string, _browserTimestamp: string, speaker: string, text: string, elementId: string) => {
       if (secretId !== this.secretId) return;
-      this.formatter.addEntry(timestamp, speaker, text, elementId);
+      this.formatter.addEntry(this.getEffectiveTimestamp(), speaker, text, elementId);
     }).catch(() => {
       // Ignore if already exposed
     });

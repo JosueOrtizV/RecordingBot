@@ -27,11 +27,12 @@ export class TranscriptFormatter {
     if (!cleanText) return;
 
     if (elementId) {
-      // Search backwards (up to 20 lines) to find the same element being updated
+      // Search backwards (up to 20 lines) to find the same element being updated.
+      // Preserve the original start timestamp so seeking jumps to when the speaker
+      // began talking rather than when the caption bubble finished updating.
       for (let i = this.entries.length - 1; i >= Math.max(0, this.entries.length - 20); i--) {
         if (this.entries[i].elementId === elementId) {
            this.entries[i].text = cleanText;
-           this.entries[i].timestamp = timestamp;
            return;
         }
       }

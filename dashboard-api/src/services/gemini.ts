@@ -131,7 +131,7 @@ ${cleanedTranscript}
           generationConfig: {
             temperature: 0.2,
             topP: 0.95,
-            maxOutputTokens: 8192,
+            maxOutputTokens: 16384,
           },
         };
 
@@ -141,6 +141,7 @@ ${cleanedTranscript}
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(requestBody),
+          signal: AbortSignal.timeout(90000),
         });
 
         if (!response.ok) {
@@ -170,11 +171,29 @@ ${cleanedTranscript}
 
         const data: any = await response.json();
         const candidate = data.candidates?.[0];
-        const generatedText = candidate?.content?.parts?.[0]?.text;
+        const finishReason = candidate?.finishReason;
+        const parts: any[] = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+        const generatedText = parts
+          .filter((p) => !p?.thought && typeof p?.text === 'string')
+          .map((p) => p.text)
+          .join('')
+          .trim();
 
-        if (generatedText && generatedText.trim().length > 0) {
-          return generatedText.trim();
+        if (!generatedText) {
+          console.warn(`[Gemini] Model ${model} returned empty text (finishReason=${finishReason})`);
+          lastError = new Error(`Modelo ${model} devolvió respuesta vacía (${finishReason || 'unknown'})`);
+          continue;
         }
+
+        if (finishReason && finishReason !== 'STOP') {
+          console.warn(
+            `[Gemini] Model ${model} stopped with finishReason=${finishReason} (chars=${generatedText.length}); trying next model...`
+          );
+          lastError = new Error(`Modelo ${model} truncó la minuta (${finishReason})`);
+          continue;
+        }
+
+        return generatedText;
       } catch (err: any) {
         console.warn(`[Gemini] Exception calling model ${model} (attempt ${attempt}/${maxAttempts}):`, err.message);
         lastError = err;
