@@ -67,9 +67,9 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '1.75'
-          memory: 2048M
-          pids: 450
+          cpus: '2.5'
+          memory: 3072M
+          pids: 800
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9223/json/version && curl -fsS http://127.0.0.1:4714/health"]
       interval: 30s
