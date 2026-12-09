@@ -107,7 +107,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
     const queryParams = [...params, limit, offset];
     const recordingsRes = await query(
       `SELECT id, user_id, meeting_title, meeting_url, calendar_event_id,
-              drive_file_id, drive_url, duration_seconds, recording_mode,
+              drive_file_id, drive_url, duration_seconds, recording_mode, source,
               status, error_message, started_at, completed_at, created_at,
               CASE WHEN transcript_text IS NOT NULL AND length(transcript_text) > 0 THEN true ELSE false END as has_transcript
        FROM recordings

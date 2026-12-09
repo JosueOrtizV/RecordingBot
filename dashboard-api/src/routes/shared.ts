@@ -17,7 +17,7 @@ router.get('/:token', async (req: Request, res: Response) => {
 
     const recRes = await query(
       `SELECT r.id, r.meeting_title, r.meeting_url, r.drive_file_id, r.drive_url,
-              r.duration_seconds, r.recording_mode, r.status, r.transcript_text,
+              r.duration_seconds, r.recording_mode, r.source, r.status, r.transcript_text,
               COALESCE(
                 r.ai_minutes_text,
                 (SELECT r2.ai_minutes_text FROM recordings r2 
@@ -94,6 +94,7 @@ router.get('/:token', async (req: Request, res: Response) => {
         drive_url: recording.drive_url,
         duration_seconds: recording.duration_seconds,
         recording_mode: recording.recording_mode,
+        source: recording.source || 'bot',
         status: recording.status,
         transcript_text: recording.transcript_text,
         ai_minutes_text: recording.ai_minutes_text,

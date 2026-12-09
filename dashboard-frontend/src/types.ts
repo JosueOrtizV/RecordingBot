@@ -69,7 +69,8 @@ export interface Recording {
   drive_url?: string;
   duration_seconds?: number;
   recording_mode: 'video' | 'audio' | 'transcript_only';
-  status: 'pending' | 'recording' | 'paused' | 'processing' | 'completed' | 'failed' | 'cancelled';
+  source?: 'bot' | 'browser_capture' | 'manual_upload';
+  status: 'pending' | 'uploading' | 'recording' | 'paused' | 'processing' | 'completed' | 'failed' | 'cancelled';
   error_message?: string;
   has_transcript: boolean;
   transcript_text?: string;

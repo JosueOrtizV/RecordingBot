@@ -71,6 +71,11 @@ export const RecordingCardMobile: React.FC<RecordingCardMobileProps> = ({
                 <CheckCircle2 className="w-3 h-3 text-emerald-500" />
                 <span>Completada</span>
               </span>
+            ) : recording.status === 'uploading' ? (
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-400 bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 rounded-full">
+                <Loader2 className="w-3 h-3 text-sky-500 animate-spin" />
+                <span>Subiendo...</span>
+              </span>
             ) : recording.status === 'processing' ? (
               <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-400 bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 rounded-full">
                 <Loader2 className="w-3 h-3 text-sky-500 animate-spin" />

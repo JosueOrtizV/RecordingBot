@@ -28,18 +28,22 @@ import {
   XCircle,
   Pause,
   Play,
+  Monitor,
+  UploadCloud,
 } from 'lucide-react';
 import { format, startOfWeek, endOfWeek } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { StopRecordingModal } from '../components/StopRecordingModal';
 import { RecordingCardMobile } from '../components/RecordingCardMobile';
+import { useLocalRecorder } from '../context/LocalRecorderContext';
 
 type TimeRangeFilter = 'today' | 'week' | 'month' | 'all';
 type ModeFilter = 'all' | 'video' | 'audio' | 'transcript_only';
-type StatusFilter = 'all' | 'completed' | 'recording' | 'paused' | 'processing' | 'failed' | 'cancelled';
+type StatusFilter = 'all' | 'completed' | 'recording' | 'paused' | 'processing' | 'uploading' | 'failed' | 'cancelled';
 
 export const RecordingsPage: React.FC = () => {
   const navigate = useNavigate();
+  const { openModal } = useLocalRecorder();
   const [selectedForStop, setSelectedForStop] = useState<{ id: string; title: string } | null>(null);
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [stats, setStats] = useState<RecordingStats | null>(null);
@@ -123,7 +127,7 @@ export const RecordingsPage: React.FC = () => {
   // Polling automático cuando haya reuniones en curso o procesándose
   useEffect(() => {
     const hasLiveRecordings = recordings.some((r) =>
-      ['pending', 'recording', 'paused', 'processing'].includes(r.status)
+      ['pending', 'uploading', 'recording', 'paused', 'processing'].includes(r.status)
     );
     if (!hasLiveRecordings) return;
 
@@ -133,6 +137,14 @@ export const RecordingsPage: React.FC = () => {
 
     return () => clearInterval(interval);
   }, [recordings, page]);
+
+  useEffect(() => {
+    const onUploaded = () => {
+      loadRecordings(1);
+    };
+    window.addEventListener('recordingbot:local-uploaded', onUploaded);
+    return () => window.removeEventListener('recordingbot:local-uploaded', onUploaded);
+  }, []);
 
   const deleteRecording = async (target: Recording | string) => {
     const rec = typeof target === 'string' ? recordings.find((r) => r.id === target) : target;
@@ -221,14 +233,32 @@ export const RecordingsPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          onClick={() => loadRecordings(page)}
-          disabled={loading}
-          className="self-start sm:self-auto flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 shadow-sm transition-all active:scale-95 disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 text-indigo-500 ${loading ? 'animate-spin' : ''}`} />
-          <span>Actualizar</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => openModal({ tab: 'record' })}
+            className="flex items-center gap-2 px-3.5 py-2 text-xs font-bold rounded-2xl bg-rose-600 hover:bg-rose-500 text-white shadow-sm transition-all active:scale-95 cursor-pointer"
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            <span>Grabar Respaldo</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openModal({ tab: 'upload' })}
+            className="flex items-center gap-2 px-3.5 py-2 text-xs font-bold rounded-2xl bg-sky-600 hover:bg-sky-500 text-white shadow-sm transition-all active:scale-95 cursor-pointer"
+          >
+            <UploadCloud className="w-3.5 h-3.5" />
+            <span>Subir Archivo</span>
+          </button>
+          <button
+            onClick={() => loadRecordings(page)}
+            disabled={loading}
+            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 shadow-sm transition-all active:scale-95 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-indigo-500 ${loading ? 'animate-spin' : ''}`} />
+            <span>Actualizar</span>
+          </button>
+        </div>
       </div>
 
       {/* Stats Ribbon */}
@@ -418,6 +448,7 @@ export const RecordingsPage: React.FC = () => {
               >
                 <option value="all">Todos los estados</option>
                 <option value="completed">Completadas</option>
+                <option value="uploading">Subiendo</option>
                 <option value="processing">Procesando</option>
                 <option value="recording">En Curso</option>
                 <option value="paused">En Pausa</option>
@@ -515,8 +546,20 @@ export const RecordingsPage: React.FC = () => {
                     >
                       {/* Meeting Title & Meet Link */}
                       <td className="py-4 pr-4">
-                        <div className="font-bold text-slate-900 dark:text-slate-100 max-w-[260px] truncate text-[13px] group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
-                          {rec.meeting_title || 'Reunión sin título'}
+                        <div className="flex items-center gap-2">
+                          <div className="font-bold text-slate-900 dark:text-slate-100 max-w-[240px] truncate text-[13px] group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                            {rec.meeting_title || 'Reunión sin título'}
+                          </div>
+                          {rec.source === 'browser_capture' && (
+                            <span className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20">
+                              Local
+                            </span>
+                          )}
+                          {rec.source === 'manual_upload' && (
+                            <span className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">
+                              Subida
+                            </span>
+                          )}
                         </div>
                         {rec.meeting_url && (
                           <a
@@ -580,6 +623,11 @@ export const RecordingsPage: React.FC = () => {
                           <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-0.5 rounded-full font-bold">
                             <CheckCircle2 className="w-3 h-3 text-emerald-500" />
                             Completada
+                          </span>
+                        ) : rec.status === 'uploading' ? (
+                          <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-700 dark:text-sky-300 bg-sky-500/10 border border-sky-500/20 px-2.5 py-0.5 rounded-full font-bold">
+                            <Loader2 className="w-3 h-3 text-sky-500 animate-spin" />
+                            Subiendo...
                           </span>
                         ) : rec.status === 'processing' ? (
                           <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-700 dark:text-sky-300 bg-sky-500/10 border border-sky-500/20 px-2.5 py-0.5 rounded-full font-bold">

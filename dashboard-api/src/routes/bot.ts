@@ -260,6 +260,7 @@ router.get('/status', requireAuth, async (req: Request, res: Response) => {
        FROM recordings r
        JOIN users u ON u.id = r.user_id
        WHERE r.status IN ('pending', 'recording', 'paused', 'processing')
+         AND COALESCE(r.source, 'bot') = 'bot'
        ORDER BY r.started_at DESC`
     );
 
@@ -307,6 +308,7 @@ router.get('/status', requireAuth, async (req: Request, res: Response) => {
                FROM recordings r
                JOIN users u ON u.id = r.user_id
                WHERE r.status IN ('pending', 'recording', 'paused', 'processing')
+                 AND COALESCE(r.source, 'bot') = 'bot'
                ORDER BY r.started_at DESC`
             );
           }

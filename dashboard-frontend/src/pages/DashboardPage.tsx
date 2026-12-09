@@ -3,12 +3,14 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { fetchApi } from '../api/client';
 import { ScheduledMeeting, Recording } from '../types';
-import { Video, Calendar, Disc, ExternalLink, FileText, ArrowRight, Clock, HardDrive, Sparkles, Bot } from 'lucide-react';
+import { Video, Calendar, Disc, ExternalLink, FileText, ArrowRight, Clock, HardDrive, Sparkles, Bot, Monitor } from 'lucide-react';
 import { startOfWeek, endOfWeek, isToday } from 'date-fns';
 import { RecordingCardMobile } from '../components/RecordingCardMobile';
+import { useLocalRecorder } from '../context/LocalRecorderContext';
 
 export const DashboardPage: React.FC = () => {
   const { user, settings } = useAuth();
+  const { openModal } = useLocalRecorder();
 
   const [upcoming, setUpcoming] = useState<ScheduledMeeting[]>([]);
   const [recordings, setRecordings] = useState<Recording[]>([]);
@@ -79,13 +81,24 @@ export const DashboardPage: React.FC = () => {
           </p>
         </div>
 
-        <Link
-          to="/join"
-          className="flex items-center gap-2 bg-sky-600 hover:bg-sky-500 text-white font-semibold px-5 py-3 rounded-2xl shadow-md shadow-sky-600/20 transition-all shrink-0 active:scale-95 text-sm z-10"
-        >
-          <Video className="w-4 h-4" />
-          <span>Unirse a Reunión Directa</span>
-        </Link>
+        <div className="flex flex-wrap items-center gap-3 z-10 shrink-0">
+          <button
+            type="button"
+            onClick={() => openModal({ tab: 'record' })}
+            className="flex items-center gap-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 font-semibold px-4 py-3 rounded-2xl shadow-sm transition-all active:scale-95 text-sm cursor-pointer"
+          >
+            <Monitor className="w-4 h-4 text-rose-500" />
+            <span>Grabar / Subir Respaldo</span>
+          </button>
+
+          <Link
+            to="/join"
+            className="flex items-center gap-2 bg-sky-600 hover:bg-sky-500 text-white font-semibold px-5 py-3 rounded-2xl shadow-md shadow-sky-600/20 transition-all shrink-0 active:scale-95 text-sm"
+          >
+            <Video className="w-4 h-4" />
+            <span>Unirse a Reunión Directa</span>
+          </Link>
+        </div>
       </div>
 
       {/* Stats Cards */}

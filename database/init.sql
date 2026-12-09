@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS recordings (
     ai_minutes_text TEXT,                     -- minuta generada por Gemini AI guardada en DB
     duration_seconds INTEGER,
     recording_mode VARCHAR(20) DEFAULT 'video',  -- 'video', 'audio', 'transcript_only'
-    status VARCHAR(20) DEFAULT 'pending',        -- 'pending', 'recording', 'completed', 'failed'
+    source VARCHAR(20) DEFAULT 'bot',            -- 'bot', 'browser_capture', 'manual_upload'
+    status VARCHAR(20) DEFAULT 'pending',        -- 'pending', 'uploading', 'recording', 'processing', 'completed', 'failed'
     error_message TEXT,
     dedup_group_id UUID,                      -- si fue reunión compartida, enlazar copias
     share_token UUID DEFAULT NULL,            -- token único para enlaces compartidos

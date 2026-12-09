@@ -2,12 +2,13 @@ import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
-import { pool } from './db.js';
+import { ensureDatabaseSchema, pool } from './db.js';
 
 import authRoutes from './routes/auth.js';
 import calendarRoutes from './routes/calendar.js';
 import settingsRoutes from './routes/settings.js';
 import recordingsRoutes from './routes/recordings.js';
+import localRecordingsRoutes from './routes/localRecordings.js';
 import botRoutes from './routes/bot.js';
 import sharedRoutes from './routes/shared.js';
 import adminRoutes from './routes/admin.js';
@@ -49,6 +50,7 @@ app.get('/health', async (_req, res) => {
 app.use('/auth', authRoutes);
 app.use('/api/calendar', calendarRoutes);
 app.use('/api/settings', settingsRoutes);
+app.use('/api/recordings/local', localRecordingsRoutes);
 app.use('/api/recordings', recordingsRoutes);
 app.use('/api/bot', botRoutes);
 app.use('/api/shared', sharedRoutes);
@@ -61,6 +63,14 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
     error: err.message || 'Internal Server Error',
   });
 });
+
+ensureDatabaseSchema()
+  .then(() => {
+    console.log('[Dashboard-API] Database schema verified');
+  })
+  .catch((err) => {
+    console.error('[Dashboard-API] Failed to verify database schema:', err);
+  });
 
 app.listen(config.port, () => {
   console.log('=============================================');

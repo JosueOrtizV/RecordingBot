@@ -27,3 +27,12 @@ export async function query(text: string, params?: any[]) {
   }
   return res;
 }
+
+/**
+ * Idempotently ensure new schema columns exist on already-provisioned databases.
+ */
+export async function ensureDatabaseSchema(): Promise<void> {
+  await pool.query(
+    `ALTER TABLE recordings ADD COLUMN IF NOT EXISTS source VARCHAR(20) DEFAULT 'bot';`
+  );
+}
