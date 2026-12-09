@@ -27,10 +27,50 @@ function pickSupportedMimeType(candidates: string[]): string {
   return '';
 }
 
-export async function listAudioInputDevices(): Promise<MediaDeviceInfo[]> {
-  if (!navigator.mediaDevices?.enumerateDevices) return [];
-  const devices = await navigator.mediaDevices.enumerateDevices();
-  return devices.filter((d) => d.kind === 'audioinput');
+export interface AudioDeviceScanResult {
+  devices: MediaDeviceInfo[];
+  hasLabels: boolean;
+  permissionState: 'granted' | 'prompt' | 'denied' | 'unknown';
+}
+
+export async function listAudioInputDevices(requestPermission = false): Promise<AudioDeviceScanResult> {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    return { devices: [], hasLabels: false, permissionState: 'unknown' };
+  }
+
+  let permissionState: 'granted' | 'prompt' | 'denied' | 'unknown' = 'unknown';
+  try {
+    if (navigator.permissions?.query) {
+      const perm = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+      permissionState = perm.state;
+    }
+  } catch {
+    // Browsers without permissions.query('microphone') support
+  }
+
+  let devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+    (d) => d.kind === 'audioinput'
+  );
+  let hasLabels = devices.some((d) => Boolean(d.label && d.label.trim().length > 0));
+
+  // Chrome/Edge only expose real device labels and full hardware list after getUserMedia({ audio: true }) is allowed once
+  if (!hasLabels && requestPermission && permissionState !== 'denied' && navigator.mediaDevices.getUserMedia) {
+    try {
+      const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      tempStream.getTracks().forEach((t) => t.stop());
+      permissionState = 'granted';
+      devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+        (d) => d.kind === 'audioinput'
+      );
+      hasLabels = devices.some((d) => Boolean(d.label && d.label.trim().length > 0));
+    } catch (err: any) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        permissionState = 'denied';
+      }
+    }
+  }
+
+  return { devices, hasLabels, permissionState };
 }
 
 /**

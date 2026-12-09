@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   X,
   Monitor,
@@ -11,6 +11,7 @@ import {
   Info,
   Loader2,
   Calendar,
+  RefreshCw,
 } from 'lucide-react';
 import { useLocalRecorder } from '../context/LocalRecorderContext';
 import { listAudioInputDevices } from '../services/localRecorder';
@@ -36,6 +37,9 @@ export const LocalRecorderModal: React.FC = () => {
   const [mode, setMode] = useState<'video' | 'audio'>('video');
   const [includeMic, setIncludeMic] = useState(true);
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micLabelsVisible, setMicLabelsVisible] = useState(false);
+  const [micPermissionState, setMicPermissionState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
+  const [loadingMics, setLoadingMics] = useState(false);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [transcribeWithAi, setTranscribeWithAi] = useState(true);
 
@@ -45,21 +49,32 @@ export const LocalRecorderModal: React.FC = () => {
 
   const [calendarSuggestions, setCalendarSuggestions] = useState<ScheduledMeeting[]>([]);
 
+  const scanMicrophones = useCallback(async (requestPermission: boolean) => {
+    setLoadingMics(true);
+    try {
+      const result = await listAudioInputDevices(requestPermission);
+      setMicDevices(result.devices);
+      setMicLabelsVisible(result.hasLabels);
+      setMicPermissionState(result.permissionState);
+      if (result.devices.length > 0) {
+        setSelectedMicId((prev) => {
+          const stillExists = prev && result.devices.some((d) => d.deviceId === prev);
+          return stillExists ? prev : result.devices[0].deviceId;
+        });
+      }
+    } catch {
+      // Ignore enumerate failure
+    } finally {
+      setLoadingMics(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!modalOpen) return;
 
     setTitle(prefilledTitle || '');
     setMeetingUrl(prefilledMeetingUrl || '');
     setSelectedFile(null);
-
-    listAudioInputDevices()
-      .then((devices) => {
-        setMicDevices(devices);
-        if (devices.length > 0 && !selectedMicId) {
-          setSelectedMicId(devices[0].deviceId);
-        }
-      })
-      .catch(() => {});
 
     fetchApi<{ meetings: ScheduledMeeting[] }>('/api/calendar/upcoming')
       .then((res) => {
@@ -73,6 +88,19 @@ export const LocalRecorderModal: React.FC = () => {
       })
       .catch(() => {});
   }, [modalOpen, prefilledTitle, prefilledMeetingUrl]);
+
+  useEffect(() => {
+    if (!modalOpen || modalTab !== 'record' || !includeMic) return;
+    void scanMicrophones(true);
+
+    const handleDeviceChange = () => {
+      void scanMicrophones(false);
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+    };
+  }, [modalOpen, modalTab, includeMic, scanMicrophones]);
 
   useEffect(() => {
     if (!modalOpen) return;
@@ -279,18 +307,37 @@ export const LocalRecorderModal: React.FC = () => {
                 />
               </label>
 
-              {includeMic && micDevices.length > 0 && (
-                <select
-                  value={selectedMicId}
-                  onChange={(e) => setSelectedMicId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 focus:outline-none"
-                >
-                  {micDevices.map((d, idx) => (
-                    <option key={d.deviceId || idx} value={d.deviceId}>
-                      {d.label || `Micrófono ${idx + 1}`}
-                    </option>
-                  ))}
-                </select>
+              {includeMic && (
+                micLabelsVisible && micDevices.length > 0 ? (
+                  <select
+                    value={selectedMicId}
+                    onChange={(e) => setSelectedMicId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200 focus:outline-none"
+                  >
+                    {micDevices.map((d, idx) => (
+                      <option key={d.deviceId || idx} value={d.deviceId}>
+                        {d.label || `Micrófono ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-700 dark:text-amber-300">
+                    <span>
+                      {micPermissionState === 'denied'
+                        ? 'Permiso de micrófono bloqueado. Actívalo en el candado de la barra de direcciones para elegir dispositivo.'
+                        : 'Autoriza el micrófono una vez para listar todos tus dispositivos (HyperX, webcam, etc.).'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingMics}
+                      onClick={() => void scanMicrophones(true)}
+                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingMics ? 'animate-spin' : ''}`} />
+                      <span>Detectar</span>
+                    </button>
+                  </div>
+                )
               )}
             </div>
 
