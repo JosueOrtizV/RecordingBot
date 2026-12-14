@@ -20,29 +20,6 @@ export function isExternalBrowserContext(context?: BrowserContext | null): boole
   return Boolean(context && externalBrowserContexts.has(context));
 }
 
-async function applyGoogleAntiDetectInitScript(context: BrowserContext): Promise<void> {
-  // Remote connectOverCDP contexts do not inherit puppeteer stealth evasions automatically;
-  // keep this minimal so WebRTC, codecs, and PulseAudio remain completely unaffected.
-  await context.addInitScript(() => {
-    try {
-      if ((navigator as any).webdriver !== undefined) {
-        Object.defineProperty(navigator, 'webdriver', {
-          get: () => undefined,
-          configurable: true,
-        });
-      }
-      if (!navigator.languages || navigator.languages.length < 2) {
-        Object.defineProperty(navigator, 'languages', {
-          get: () => ['es-MX', 'es', 'en-US', 'en'],
-          configurable: true,
-        });
-      }
-    } catch {
-      // Ignore non-configurable runtime environments
-    }
-  });
-}
-
 async function resizeBrowserWindow(page: Page, size: { width: number; height: number }, correlationId: string) {
   const log = getCorrelationIdLog(correlationId);
 
@@ -96,7 +73,6 @@ async function openExternalGooglePage(browser: Browser, correlationId: string): 
     } : {}),
   });
   externalBrowserContexts.add(context);
-  await applyGoogleAntiDetectInitScript(context);
 
   const page = await context.newPage();
   await resizeBrowserWindow(page, GOOGLE_WINDOW_SIZE, correlationId);

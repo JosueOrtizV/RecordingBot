@@ -459,7 +459,7 @@ export class GoogleMeetBot extends MeetBotBase {
       return 'timeout';
     };
 
-    const reloadWithFreshSession = async (reason: string, preferRotateContext: boolean): Promise<void> => {
+    const reloadWithFreshSession = async (reason: string, preferRotateContext: boolean, delayMs: number): Promise<void> => {
       if (preferRotateContext && isExternalBrowserContext(this.page.context())) {
         const rotatedPage = await rotateExternalBrowserPage(this.page, this._correlationId);
         if (rotatedPage) {
@@ -467,7 +467,8 @@ export class GoogleMeetBot extends MeetBotBase {
           this._logger.info('Rotated to clean external Chrome CDP context before retry...', { reason });
         }
       }
-      await this.page.waitForTimeout(1200 + Math.floor(Math.random() * 800));
+      const jitterMs = Math.floor(Math.random() * 1500);
+      await this.page.waitForTimeout(delayMs + jitterMs);
       await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
     };
 
@@ -528,17 +529,20 @@ export class GoogleMeetBot extends MeetBotBase {
 
     let joinedMeeting = false;
     const maxJoinRequestAttempts = Math.max(1, config.googleAnonymousJoinRequestAttempts);
+    const lobbyRetryBackoffsMs = [6000, 12000, 20000, 30000, 45000];
     try {
       for (let joinRequestAttempt = 1; joinRequestAttempt <= maxJoinRequestAttempts; joinRequestAttempt++) {
         if (joinRequestAttempt > 1) {
+          const retryDelayMs = lobbyRetryBackoffsMs[Math.min(joinRequestAttempt - 2, lobbyRetryBackoffsMs.length - 1)];
           this._logger.info('Retrying anonymous Google Meet join request...', {
             joinRequestAttempt,
             maxJoinRequestAttempts,
+            retryDelayMs,
             userId,
             teamId
           });
 
-          await reloadWithFreshSession(`lobby_retry_${joinRequestAttempt}`, true);
+          await reloadWithFreshSession(`lobby_retry_${joinRequestAttempt}`, true, retryDelayMs);
         }
 
         this._logger.info('Waiting for the input field to be visible...', {
@@ -569,7 +573,7 @@ export class GoogleMeetBot extends MeetBotBase {
           });
 
           if (preJoinAttempt < maxPreJoinAttempts) {
-            await reloadWithFreshSession(`prejoin_${preJoinState}_${preJoinAttempt}`, preJoinAttempt >= 2);
+            await reloadWithFreshSession(`prejoin_${preJoinState}_${preJoinAttempt}`, preJoinAttempt >= 3, preJoinAttempt * 2500);
           }
         }
 
@@ -580,7 +584,7 @@ export class GoogleMeetBot extends MeetBotBase {
 
         this._logger.info('Filling the input field with the name...');
         await this.page.locator(nameInputSelector).first().fill(displayName);
-        await this.page.waitForTimeout(450 + Math.floor(Math.random() * 250));
+        await this.page.waitForTimeout(700 + Math.floor(Math.random() * 400));
 
         await retryActionWithWait(
           'Clicking the "Ask to join" button',
