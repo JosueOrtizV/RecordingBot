@@ -12,9 +12,35 @@ chromium.use(stealthPlugin);
 export type BotType = 'microsoft' | 'google' | 'zoom';
 
 const externalBrowserContexts = new WeakSet<BrowserContext>();
+const browsersWithDisconnectListener = new WeakSet<Browser>();
+const GOOGLE_VIEWPORT_SIZE = { width: 1280, height: 720 };
+const GOOGLE_WINDOW_SIZE = { width: GOOGLE_VIEWPORT_SIZE.width, height: GOOGLE_VIEWPORT_SIZE.height + 80 };
 
 export function isExternalBrowserContext(context?: BrowserContext | null): boolean {
   return Boolean(context && externalBrowserContexts.has(context));
+}
+
+async function applyGoogleAntiDetectInitScript(context: BrowserContext): Promise<void> {
+  // Remote connectOverCDP contexts do not inherit puppeteer stealth evasions automatically;
+  // keep this minimal so WebRTC, codecs, and PulseAudio remain completely unaffected.
+  await context.addInitScript(() => {
+    try {
+      if ((navigator as any).webdriver !== undefined) {
+        Object.defineProperty(navigator, 'webdriver', {
+          get: () => undefined,
+          configurable: true,
+        });
+      }
+      if (!navigator.languages || navigator.languages.length < 2) {
+        Object.defineProperty(navigator, 'languages', {
+          get: () => ['es-MX', 'es', 'en-US', 'en'],
+          configurable: true,
+        });
+      }
+    } catch {
+      // Ignore non-configurable runtime environments
+    }
+  });
 }
 
 async function resizeBrowserWindow(page: Page, size: { width: number; height: number }, correlationId: string) {
@@ -41,21 +67,56 @@ async function resizeBrowserWindow(page: Page, size: { width: number; height: nu
 function attachBrowserErrorHandlers(browser: Browser | null, context: BrowserContext, page: Page, correlationId: string) {
   const log = getCorrelationIdLog(correlationId);
 
-  browser?.on('disconnected', () => {
-    console.log(`${log} Browser has disconnected!`);
-  });
+  if (browser && !browsersWithDisconnectListener.has(browser)) {
+    browsersWithDisconnectListener.add(browser);
+    browser.on('disconnected', () => {
+      console.log(`${log} Browser has disconnected!`);
+    });
+  }
 
   context.on('close', () => {
     console.log(`${log} Browser has closed!`);
   });
 
-  page.on('crash', (page) => {
-    console.error(`${log} Page has crashed! ${page?.url()}`);
+  page.on('crash', (crashedPage) => {
+    console.error(`${log} Page has crashed! ${crashedPage?.url()}`);
   });
 
-  page.on('close', (page) => {
-    console.log(`${log} Page has closed! ${page?.url()}`);
+  page.on('close', (closedPage) => {
+    console.log(`${log} Page has closed! ${closedPage?.url()}`);
   });
+}
+
+async function openExternalGooglePage(browser: Browser, correlationId: string): Promise<Page> {
+  const context = await browser.newContext({
+    viewport: GOOGLE_VIEWPORT_SIZE,
+    ignoreHTTPSErrors: true,
+    ...(config.googleChromeStorageStatePath ? {
+      storageState: config.googleChromeStorageStatePath,
+    } : {}),
+  });
+  externalBrowserContexts.add(context);
+  await applyGoogleAntiDetectInitScript(context);
+
+  const page = await context.newPage();
+  await resizeBrowserWindow(page, GOOGLE_WINDOW_SIZE, correlationId);
+  await page.setViewportSize(GOOGLE_VIEWPORT_SIZE);
+  attachBrowserErrorHandlers(browser, context, page, correlationId);
+
+  return page;
+}
+
+export async function rotateExternalBrowserPage(currentPage: Page, correlationId: string): Promise<Page | null> {
+  const currentContext = currentPage.context();
+  const browser = currentContext?.browser();
+  if (!isExternalBrowserContext(currentContext) || !browser || !browser.isConnected()) {
+    return null;
+  }
+
+  await currentPage.close().catch(() => {});
+  await currentContext.close().catch(() => {});
+
+  return await openExternalGooglePage(browser, correlationId);
 }
 
 async function launchBrowserWithTimeout(launchFn: () => Promise<Browser>, timeoutMs: number, correlationId: string): Promise<Browser> {
@@ -221,18 +282,7 @@ async function createBrowserContext(url: string, correlationId: string, botType:
       correlationId
     );
 
-    const context = await browser.newContext({
-      ...contextOptions,
-      ...(config.googleChromeStorageStatePath ? {
-        storageState: config.googleChromeStorageStatePath,
-      } : {}),
-    });
-    externalBrowserContexts.add(context);
-
-    const page = await context.newPage();
-    await resizeBrowserWindow(page, browserWindowSize, correlationId);
-    await page.setViewportSize(size);
-    attachBrowserErrorHandlers(browser, context, page, correlationId);
+    const page = await openExternalGooglePage(browser, correlationId);
 
     console.log(`${getCorrelationIdLog(correlationId)} External Chrome connected successfully!`);
 

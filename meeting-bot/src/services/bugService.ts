@@ -36,11 +36,11 @@ export const uploadDebugImage = async (
       // TODO add disk based file saving
       return;
     }
-    logger.info('Begin upload Debug Image', userId);
     if (!config.miscStorageBucket) {
-      logger.error('Developer TODO: Add .env value for GCP_MISC_BUCKET', userId);
+      logger.debug('Skipping debug image upload: GCP_MISC_BUCKET not configured', { fileName, userId });
       return;
     }
+    logger.info('Begin upload Debug Image', userId);
     const bot = botId ?? 'bot';
     const now = opts?.skipTimestamp ? '' : `-${new Date().toISOString()}`;
     const qualifiedFile = `${config.miscStorageFolder}/${userId}/${bot}/${fileName}${now}.png`;

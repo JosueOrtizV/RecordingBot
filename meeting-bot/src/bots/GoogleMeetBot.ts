@@ -11,7 +11,7 @@ import { browserLogCaptureCallback } from '../util/logger';
 import { getWaitingPromise } from '../lib/promise';
 import { retryActionWithWait } from '../util/resilience';
 import { uploadDebugImage } from '../services/bugService';
-import createBrowserContext, { isExternalBrowserContext } from '../lib/chromium';
+import createBrowserContext, { isExternalBrowserContext, rotateExternalBrowserPage } from '../lib/chromium';
 import { GOOGLE_LOBBY_MODE_HOST_TEXT, GOOGLE_REQUEST_DENIED, GOOGLE_REQUEST_TIMEOUT } from '../constants';
 import { getRecordingMimeTypesForExtension } from '../lib/recording';
 import { getGoogleMeetDisplayName } from '../util/googleMeetDisplayName';
@@ -294,7 +294,77 @@ export class GoogleMeetBot extends MeetBotBase {
       return false;
     };
 
+    const BLOCKED_PREJOIN_PHRASES = [
+      'no puedes unirte a esta videollamada',
+      "you can't join this video call",
+      'volviendo a la pantalla principal',
+      'returning to home screen',
+      'no puedes acceder a esta videollamada',
+      "you can't access this video call",
+      'se produjo un error',
+    ];
+
+    const LOBBY_WAITING_PHRASES = [
+      'espera a que',
+      'anfitrión de la reunión te agregue',
+      'te agregue a la llamada',
+      'solicitando unirse',
+      'esperando a que te den acceso',
+      'esperando al anfitrión',
+      'please wait until a meeting host brings you',
+      'someone will let you in soon',
+      'someone let you into the meeting',
+      'asking to join',
+      'bitte warten sie, bis sie vom organisator',
+      'teilnahme erbitten',
+    ];
+
+    const REQUEST_TIMEOUT_PHRASES = [
+      'nadie ha respondido a tu solicitud',
+      'no respondió a tu solicitud',
+      'solicitud para unirte expiró',
+      'no one replied to your request',
+      'request to join timed out',
+      'niemand hat auf ihre teilnahmeanfrage geantwortet',
+      GOOGLE_REQUEST_TIMEOUT.toLowerCase(),
+    ];
+
+    const REQUEST_DENIED_PHRASES = [
+      GOOGLE_REQUEST_DENIED.toLowerCase(),
+      'rechazó tu solicitud',
+      'alguien de la llamada rechazó tu solicitud',
+      'denegó tu solicitud',
+      'no se te permite unirte',
+      'not allowed to join',
+    ];
+
+    const JOIN_BUTTON_TEXTS = [
+      'Ask to join',
+      'Join now',
+      'Join anyway',
+      'Solicitar unirse',
+      'Unirse ahora',
+      'Teilnahme erbitten',
+      'Jetzt teilnehmen',
+      'Trotzdem teilnehmen',
+    ];
+
     const clickContinueAsGuestIfPresent = async () => {
+      const guestLocator = this.page
+        .locator('button, [role="button"]')
+        .filter({ hasText: /Continuar como invitado|Continue as guest|Als Gast fortfahren/i })
+        .first();
+
+      if (await guestLocator.isVisible({ timeout: 400 }).catch(() => false)) {
+        try {
+          await guestLocator.click({ timeout: 2000 });
+          this._logger.info('Clicked "Continue as guest / Continuar como invitado" button...');
+          return true;
+        } catch {
+          // Fall back to DOM click below
+        }
+      }
+
       const clicked = await this.page.evaluate(() => {
         const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
         const guestBtn = btns.find((el) => {
@@ -316,43 +386,96 @@ export class GoogleMeetBot extends MeetBotBase {
       return clicked;
     };
 
-    const waitForPreJoinReady = async (timeoutMs = 25000) => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await clickContinueWithoutDevicesIfPresent(500);
-        const clickedGuest = await clickContinueAsGuestIfPresent();
-        if (clickedGuest) {
-          await this.page.waitForTimeout(800);
+    const clickAskToJoinButton = async (attemptLabel: string): Promise<boolean> => {
+      for (const text of JOIN_BUTTON_TEXTS) {
+        try {
+          const button = this.page.locator('button', { hasText: new RegExp(text, 'i') }).first();
+          if (await button.isVisible({ timeout: 1000 }).catch(() => false) && await button.isEnabled({ timeout: 1000 }).catch(() => false)) {
+            await button.click({ timeout: 3000 });
+            this._logger.info(`Success clicked using "${text}" action (${attemptLabel})...`);
+            return true;
+          }
+        } catch {
+          // Try DOM click fallback
         }
 
-        const state = await this.page.evaluate(() => {
+        try {
+          const clickedByDomText = await this.page.evaluate((buttonText) => {
+            const buttons = Array.from(document.querySelectorAll('button'));
+            const button = buttons.find((element) => {
+              const rect = element.getBoundingClientRect();
+              const visible = rect.width > 0 && rect.height > 0;
+              return visible &&
+                !element.disabled &&
+                (element.innerText || '').toLowerCase().includes(buttonText.toLowerCase());
+            });
+            if (!button) return false;
+            button.click();
+            return true;
+          }, text);
+
+          if (clickedByDomText) {
+            this._logger.info(`Success clicked using "${text}" DOM fallback (${attemptLabel})...`);
+            return true;
+          }
+        } catch (err) {
+          this._logger.warn(`Unable to click using "${text}" action...`);
+        }
+      }
+      return false;
+    };
+
+    const waitForPreJoinReady = async (timeoutMs = 15000): Promise<'ready' | 'blocked' | 'redirected' | 'timeout'> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const currentUrl = this.page.url();
+        if (!currentUrl.includes('meet.google.com')) {
+          return 'redirected';
+        }
+
+        await clickContinueWithoutDevicesIfPresent(400);
+        const clickedGuest = await clickContinueAsGuestIfPresent();
+        if (clickedGuest) {
+          await this.page.waitForTimeout(700);
+        }
+
+        const state = await this.page.evaluate((blockedPhrases) => {
           const bodyTxt = document.body?.innerText || '';
-          const blocked =
-            bodyTxt.includes('No puedes unirte a esta videollamada') ||
-            bodyTxt.includes("You can't join this video call") ||
-            bodyTxt.includes('Volviendo a la pantalla principal') ||
-            bodyTxt.includes('Returning to home screen');
+          const bodyLower = bodyTxt.toLowerCase();
+          const blocked = blockedPhrases.some((phrase) => bodyLower.includes(phrase));
           if (blocked) return { blocked: true, nameVisible: false };
           const inp = document.querySelector('input[type="text"]') as HTMLInputElement | null;
           if (!inp) return { blocked: false, nameVisible: false };
           const rect = inp.getBoundingClientRect();
           const stillPreparing = /Preparando la llamada|Getting ready/i.test(bodyTxt);
           return { blocked: false, nameVisible: rect.width > 0 && rect.height > 0 && !stillPreparing };
-        }).catch(() => ({ blocked: false, nameVisible: false }));
+        }, BLOCKED_PREJOIN_PHRASES).catch(() => ({ blocked: false, nameVisible: false }));
 
-        if (state.blocked || state.nameVisible) {
-          return;
-        }
-        await this.page.waitForTimeout(700);
+        if (state.blocked) return 'blocked';
+        if (state.nameVisible) return 'ready';
+        await this.page.waitForTimeout(600);
       }
 
-      await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 5000 });
+      return 'timeout';
     };
 
-    try {
-      await waitForPreJoinReady(25000);
-    } catch (dismissError) {
-      this._logger.info('Pre-join name input not ready yet, will check/retry...');
+    const reloadWithFreshSession = async (reason: string, preferRotateContext: boolean): Promise<void> => {
+      if (preferRotateContext && isExternalBrowserContext(this.page.context())) {
+        const rotatedPage = await rotateExternalBrowserPage(this.page, this._correlationId);
+        if (rotatedPage) {
+          this.page = rotatedPage;
+          this._logger.info('Rotated to clean external Chrome CDP context before retry...', { reason });
+        }
+      }
+      await this.page.waitForTimeout(1200 + Math.floor(Math.random() * 800));
+      await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
+    };
+
+    const initialPreJoinState = await waitForPreJoinReady(20000);
+    if (initialPreJoinState === 'blocked' || initialPreJoinState === 'redirected') {
+      this._logger.info('Initial Meet load showed blocked/redirected screen; will recover in join loop...', {
+        initialPreJoinState,
+      });
     }
 
     const verifyItIsOnGoogleMeetPage = async (): Promise<'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null> => {
@@ -415,123 +538,61 @@ export class GoogleMeetBot extends MeetBotBase {
             teamId
           });
 
-          await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
-
-          try {
-            await waitForPreJoinReady();
-          } catch (dismissError) {
-            this._logger.info('Continue without microphone and camera button is probably missing during retry!...');
-          }
+          await reloadWithFreshSession(`lobby_retry_${joinRequestAttempt}`, true);
         }
 
         this._logger.info('Waiting for the input field to be visible...', {
           joinRequestAttempt,
           maxJoinRequestAttempts
         });
-        await retryActionWithWait(
-          'Waiting for the input field',
-          async () => {
-            const currentUrl = this.page.url();
-            const blockedOrRedirected = !currentUrl.includes('meet.google.com') || await this.page.evaluate(() => {
-              const txt = document.body?.innerText || '';
-              return txt.includes('No puedes unirte a esta videollamada') ||
-                     txt.includes("You can't join this video call") ||
-                     txt.includes('Volviendo a la pantalla principal') ||
-                     txt.includes('Returning to home screen');
-            }).catch(() => false);
 
-            if (blockedOrRedirected) {
-              this._logger.warn('Google Meet showed blocked/redirected screen before name input; reloading meeting URL immediately...', {
-                currentUrl,
-                joinRequestAttempt,
-              });
-              await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
-              await waitForPreJoinReady().catch(() => {});
+        let nameInputReady = false;
+        const maxPreJoinAttempts = 5;
+        for (let preJoinAttempt = 1; preJoinAttempt <= maxPreJoinAttempts; preJoinAttempt++) {
+          const preJoinState = await waitForPreJoinReady(15000);
+          if (preJoinState === 'ready') {
+            const visible = await this.page.locator(nameInputSelector).first().isVisible({ timeout: 2500 }).catch(() => false);
+            if (visible) {
+              nameInputReady = true;
+              break;
             }
-
-            await waitForPreJoinReady(20000);
-            await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 10000 });
-          },
-          this._logger,
-          3,
-          5000,
-          async () => {
-            await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'text-input-field-wait', userId, this._logger, botId);
           }
-        );
+
+          const snippet = await this.page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 240)).catch(() => '');
+          this._logger.warn('Google Meet pre-join not ready; recovering quickly...', {
+            preJoinAttempt,
+            maxPreJoinAttempts,
+            preJoinState,
+            currentUrl: this.page.url(),
+            joinRequestAttempt,
+            snippet,
+          });
+
+          if (preJoinAttempt < maxPreJoinAttempts) {
+            await reloadWithFreshSession(`prejoin_${preJoinState}_${preJoinAttempt}`, preJoinAttempt >= 2);
+          }
+        }
+
+        if (!nameInputReady) {
+          await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'text-input-field-wait', userId, this._logger, botId);
+          throw new Error('Unable to find Google Meet name input after fast pre-join retries');
+        }
 
         this._logger.info('Filling the input field with the name...');
         await this.page.locator(nameInputSelector).first().fill(displayName);
-        
+        await this.page.waitForTimeout(450 + Math.floor(Math.random() * 250));
+
         await retryActionWithWait(
           'Clicking the "Ask to join" button',
           async () => {
-            // Using the Order of most probable detection
-            const possibleTexts = [
-              'Ask to join',
-              'Join now',
-              'Join anyway',
-              'Solicitar unirse',
-              'Unirse ahora',
-              'Teilnahme erbitten',
-              'Jetzt teilnehmen',
-              'Trotzdem teilnehmen',
-            ];
-
-            let buttonClicked = false;
-
-            for (const text of possibleTexts) {
-              try {
-                const clickedByDomText = await this.page.evaluate((buttonText) => {
-                  const buttons = Array.from(document.querySelectorAll('button'));
-                  const button = buttons.find((element) => {
-                    const rect = element.getBoundingClientRect();
-                    const visible = rect.width > 0 && rect.height > 0;
-                    return visible &&
-                      !element.disabled &&
-                      (element.innerText || '').toLowerCase().includes(buttonText.toLowerCase());
-                  });
-
-                  if (!button) {
-                    return false;
-                  }
-
-                  button.click();
-                  return true;
-                }, text);
-
-                if (clickedByDomText) {
-                  buttonClicked = true;
-                  this._logger.info(`Success clicked using "${text}" action...`, {
-                    joinRequestAttempt,
-                    maxJoinRequestAttempts
-                  });
-                  break;
-                }
-
-                const button = this.page.locator('button', { hasText: new RegExp(text, 'i') }).first();
-                if (await button.isVisible({ timeout: 3000 }).catch(() => false) && await button.isEnabled({ timeout: 3000 }).catch(() => false)) {
-                  await button.click({ timeout: 5000 });
-                  buttonClicked = true;
-                  this._logger.info(`Success clicked using "${text}" action...`, {
-                    joinRequestAttempt,
-                    maxJoinRequestAttempts
-                  });
-                  break;
-                }
-              } catch(err) {
-                this._logger.warn(`Unable to click using "${text}" action...`);
-              }
-            }
-
-            // Throws to initiate retries
+            const buttonClicked = await clickAskToJoinButton(`attempt=${joinRequestAttempt}/${maxJoinRequestAttempts}`);
             if (!buttonClicked) {
               throw new Error('Unable to complete the join action...');
             }
           },
           this._logger,
           3,
-          15000,
+          4000,
           async () => {
             await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'ask-to-join-button-click', userId, this._logger, botId);
           }
@@ -541,12 +602,18 @@ export class GoogleMeetBot extends MeetBotBase {
 
         // Do this to ensure meeting bot has joined the meeting
         const wanderingTime = config.joinWaitTime * 60 * 1000; // Give some time to admit the bot
+        const lobbyStartTime = Date.now();
 
         let waitTimeout: NodeJS.Timeout;
         let waitInterval: NodeJS.Timeout;
         let redirectedFromMeetUrl: string | undefined;
         let redirectedFromMeetBodyText: string | undefined;
         let lobbyRequestTimedOut = false;
+        let blockedWhileJoining = false;
+        let botWasDeniedInLobby = false;
+        let retriedGhostClick = false;
+        let loggedUnrecognized12s = false;
+        let lastLobbyWaitingLogMs = 0;
 
         const waitAtLobbyPromise = new Promise<boolean>((resolveWaiting) => {
           waitTimeout = setTimeout(() => {
@@ -562,13 +629,15 @@ export class GoogleMeetBot extends MeetBotBase {
                 resolveWaiting(false);
                 return;
               }
+              const elapsedMs = Date.now() - lobbyStartTime;
               const currentUrl = this.page.url();
               if (!currentUrl.includes('meet.google.com')) {
                 redirectedFromMeetUrl = currentUrl;
                 redirectedFromMeetBodyText = await this.page.evaluate(() => document.body.innerText).catch(() => '');
                 this._logger.error('Google Meet Bot was redirected away from the meeting while waiting for admission...', {
                   currentUrl,
-                  bodyText: redirectedFromMeetBodyText,
+                  elapsedMs,
+                  bodyText: (redirectedFromMeetBodyText || '').slice(0, 240),
                   userId,
                   teamId,
                   joinRequestAttempt,
@@ -588,178 +657,175 @@ export class GoogleMeetBot extends MeetBotBase {
                 return;
               }
 
-            const detectLobbyModeHostWaitingText = async (): Promise<'WAITING_FOR_HOST_TO_ADMIT_BOT' | 'WAITING_REQUEST_TIMEOUT' | 'LOBBY_MODE_NOT_ACTIVE' | 'UNABLE_TO_DETECT_LOBBY_MODE'> => {
-              try {
-                // Check whole-page text for lobby indicators (case-insensitive)
-                const bodyText = (await this.page.evaluate(() => document.body.innerText).catch(() => ''))?.toLowerCase() || '';
+              const domSnapshot = await this.page.evaluate(
+                ({ blockedPhrases, lobbyPhrases, timeoutPhrases, deniedPhrases, joinButtonTexts }) => {
+                  const rawText = document.body?.innerText || '';
+                  const bodyLower = rawText.toLowerCase();
+                  const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 240);
 
-                const isWaitingForHost = 
-                  bodyText.includes('espera a que') ||
-                  bodyText.includes('anfitrión de la reunión te agregue') ||
-                  bodyText.includes('te agregue a la llamada') ||
-                  bodyText.includes('solicitando unirse') ||
-                  bodyText.includes('esperando a que te den acceso') ||
-                  bodyText.includes('esperando al anfitrión') ||
-                  bodyText.includes('please wait until a meeting host brings you') ||
-                  bodyText.includes('someone will let you in soon') ||
-                  bodyText.includes('someone let you into the meeting') ||
-                  bodyText.includes('asking to join') ||
-                  bodyText.includes('bitte warten sie, bis sie vom organisator') ||
-                  bodyText.includes('teilnahme erbitten');
+                  const isBlocked = blockedPhrases.some((p: string) => bodyLower.includes(p));
+                  const isWaitingLobby = lobbyPhrases.some((p: string) => bodyLower.includes(p));
+                  const isTimedOut = timeoutPhrases.some((p: string) => bodyLower.includes(p));
+                  const isDenied = deniedPhrases.some((p: string) => bodyLower.includes(p));
 
-                if (isWaitingForHost) {
-                  return 'WAITING_FOR_HOST_TO_ADMIT_BOT';
+                  const joinBtnStillVisible = Array.from(document.querySelectorAll('button')).some((btn) => {
+                    const rect = btn.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0 || btn.disabled) return false;
+                    const txt = (btn.innerText || '').toLowerCase();
+                    return joinButtonTexts.some((jt: string) => txt.includes(jt.toLowerCase()));
+                  });
+
+                  return { snippet, isBlocked, isWaitingLobby, isTimedOut, isDenied, joinBtnStillVisible };
+                },
+                {
+                  blockedPhrases: BLOCKED_PREJOIN_PHRASES,
+                  lobbyPhrases: LOBBY_WAITING_PHRASES,
+                  timeoutPhrases: REQUEST_TIMEOUT_PHRASES,
+                  deniedPhrases: REQUEST_DENIED_PHRASES,
+                  joinButtonTexts: JOIN_BUTTON_TEXTS,
                 }
+              ).catch(() => ({
+                snippet: '',
+                isBlocked: false,
+                isWaitingLobby: false,
+                isTimedOut: false,
+                isDenied: false,
+                joinBtnStillVisible: false,
+              }));
 
-                const isRequestTimedOut =
-                  bodyText.includes('nadie ha respondido a tu solicitud') ||
-                  bodyText.includes('no respondió a tu solicitud') ||
-                  bodyText.includes('solicitud para unirte expiró') ||
-                  bodyText.includes('no one replied to your request') ||
-                  bodyText.includes('request to join timed out') ||
-                  bodyText.includes('niemand hat auf ihre teilnahmeanfrage geantwortet') ||
-                  bodyText.includes(GOOGLE_REQUEST_TIMEOUT.toLowerCase());
-
-                if (isRequestTimedOut) {
-                  return 'WAITING_REQUEST_TIMEOUT';
-                }
-
-                return 'LOBBY_MODE_NOT_ACTIVE';
+              if (domSnapshot.isDenied) {
+                botWasDeniedInLobby = true;
+                this._logger.info('Google Meet Bot was denied access to the meeting...', {
+                  userId,
+                  teamId,
+                  elapsedMs,
+                  snippet: domSnapshot.snippet,
+                });
+                clearInterval(waitInterval);
+                clearTimeout(waitTimeout);
+                resolveWaiting(false);
+                return;
               }
-              catch (e: any) {
-                this._logger.error('Error detecting lobby mode host waiting text...', { error: e, message: e?.message });
-                return 'UNABLE_TO_DETECT_LOBBY_MODE';
+
+              if (domSnapshot.isBlocked) {
+                blockedWhileJoining = true;
+                this._logger.warn('Google Meet showed blocked/countdown screen while waiting for admission; aborting wait immediately for clean retry...', {
+                  currentUrl,
+                  elapsedMs,
+                  joinRequestAttempt,
+                  snippet: domSnapshot.snippet,
+                });
+                clearInterval(waitInterval);
+                clearTimeout(waitTimeout);
+                resolveWaiting(false);
+                return;
               }
-            };
 
-            let peopleElement;
-            let callButtonElement;
-            let botWasDeniedAccess = false;
-
-            try {
-              peopleElement = await this.page.locator('button[aria-label^="People" i], button[aria-label^="Personen" i], button[aria-label^="Personas" i], button[aria-label^="Participantes" i]').first().isVisible({ timeout: 500 }).catch(() => false);
-            } catch(e) {
-              // do nothing
-            }
-
-            try {
-              callButtonElement = await this.page.locator('button[aria-label="Leave call" i], button[aria-label="Anruf verlassen" i], button[aria-label="Abandonar la llamada" i]').first().isVisible({ timeout: 500 }).catch(() => false);
-            } catch(e) {
-              // do nothing
-            }
-
-            if (peopleElement || callButtonElement) {
-              // Here check the "lobby mode" that waits for the Host to join the meeting or for the Host to admit the bot
-              const lobbyModeHostWaitingText = await detectLobbyModeHostWaitingText();
-              if (lobbyModeHostWaitingText === 'WAITING_FOR_HOST_TO_ADMIT_BOT') {
-                this._logger.info('Lobby Mode: Google Meet Bot is waiting for the host to admit it...', { userId, teamId });
-                return; // Keep waiting in lobby interval, do not start recording
-              } else if (lobbyModeHostWaitingText === 'WAITING_REQUEST_TIMEOUT') {
-                this._logger.info('Lobby Mode: Google Meet Bot join request timed out...', { userId, teamId });
+              if (domSnapshot.isTimedOut) {
+                this._logger.info('Lobby Mode: Google Meet Bot join request timed out...', { userId, teamId, elapsedMs });
                 lobbyRequestTimedOut = true;
                 clearInterval(waitInterval);
                 clearTimeout(waitTimeout);
                 resolveWaiting(false);
                 return;
-              } else {
-                // Verify we are ACTUALLY inside the active meeting and NOT in any waiting state
-                try {
-                  const participantCountDetected = await this.page.evaluate(() => {
-                    try {
-                      const bodyText = (document.body.innerText || '').toLowerCase();
+              }
 
-                      // STRICT LOBBY CHECK: If ANY waiting indicator is visible, we are definitely NOT in the call!
-                      const hasLobbyIndicator = 
-                        bodyText.includes('espera a que') ||
-                        bodyText.includes('anfitrión de la reunión te agregue') ||
-                        bodyText.includes('te agregue a la llamada') ||
-                        bodyText.includes('solicitando unirse') ||
-                        bodyText.includes('esperando a que te den acceso') ||
-                        bodyText.includes('esperando al anfitrión') ||
-                        bodyText.includes('please wait until a meeting host brings you') ||
-                        bodyText.includes('someone will let you in soon') ||
-                        bodyText.includes('someone let you into the meeting') ||
-                        bodyText.includes('asking to join') ||
-                        bodyText.includes('bitte warten sie') ||
-                        bodyText.includes('you\'re the only one here') ||
-                        bodyText.includes('you will join the call when');
+              if (domSnapshot.isWaitingLobby) {
+                if (lastLobbyWaitingLogMs === 0 || Date.now() - lastLobbyWaitingLogMs >= 10000) {
+                  lastLobbyWaitingLogMs = Date.now();
+                  this._logger.info('Lobby Mode: Google Meet Bot is waiting for the host to admit it...', { userId, teamId, elapsedMs });
+                }
+                return;
+              }
 
-                      if (hasLobbyIndicator) {
-                        return false;
-                      }
+              const peopleElement = await this.page
+                .locator('button[aria-label^="People" i], button[aria-label^="Personen" i], button[aria-label^="Personas" i], button[aria-label^="Participantes" i]')
+                .first()
+                .isVisible({ timeout: 400 })
+                .catch(() => false);
+              const callButtonElement = await this.page
+                .locator('button[aria-label="Leave call" i], button[aria-label="Anruf verlassen" i], button[aria-label="Abandonar la llamada" i]')
+                .first()
+                .isVisible({ timeout: 400 })
+                .catch(() => false);
 
-                      // 1. Look for People / Participantes button with participant count >= 1
-                      const peopleButtons = document.querySelectorAll('button[aria-label*="People" i], button[aria-label*="Personen" i], button[aria-label*="Personas" i], button[aria-label*="Participantes" i]');
-                      for (const btn of Array.from(peopleButtons)) {
-                        const ariaLabel = btn.getAttribute('aria-label') || '';
-                        const match = ariaLabel.match(/(?:People|Personen|Personas|Participantes).*?(\d+)/i);
-                        if (match && parseInt(match[1], 10) >= 1) {
-                          return true;
-                        }
-                      }
-
-                      // 2. Look for active participant video tiles in the main meeting grid
-                      const activeTiles = document.querySelectorAll('div[data-participant-id], div[data-requested-participant-id], div[data-initial-participant-id]');
-                      if (activeTiles.length > 0) {
-                        return true;
-                      }
-
-                      // 3. Look for explicit in-call notifications
-                      if (bodyText.includes('you have joined the call') ||
-                          bodyText.includes('estás en la llamada') ||
-                          bodyText.includes('du nimmst an diesem anruf teil') ||
-                          bodyText.includes('se unieron participantes externos') ||
-                          bodyText.includes('people in the call') ||
-                          bodyText.includes('personas en la llamada')) {
-                        return true;
-                      }
-
-                      return false;
-                    } catch (e) {
+              if (peopleElement || callButtonElement) {
+                const participantCountDetected = await this.page.evaluate(() => {
+                  try {
+                    const bodyText = (document.body.innerText || '').toLowerCase();
+                    if (bodyText.includes("you're the only one here") || bodyText.includes('you will join the call when')) {
                       return false;
                     }
-                  });
 
-                  if (participantCountDetected) {
-                    this._logger.info('Google Meet Bot is entering the meeting...', { userId, teamId });
-                    clearInterval(waitInterval);
-                    clearTimeout(waitTimeout);
-                    resolveWaiting(true);
-                    return;
-                  } else {
-                    this._logger.info('Waiting for admission into Google Meet (host has not admitted yet)...', { userId, teamId });
-                    return;
+                    const peopleButtons = document.querySelectorAll('button[aria-label*="People" i], button[aria-label*="Personen" i], button[aria-label*="Personas" i], button[aria-label*="Participantes" i]');
+                    for (const btn of Array.from(peopleButtons)) {
+                      const ariaLabel = btn.getAttribute('aria-label') || '';
+                      const match = ariaLabel.match(/(?:People|Personen|Personas|Participantes).*?(\d+)/i);
+                      if (match && parseInt(match[1], 10) >= 1) {
+                        return true;
+                      }
+                    }
+
+                    const activeTiles = document.querySelectorAll('div[data-participant-id], div[data-requested-participant-id], div[data-initial-participant-id]');
+                    if (activeTiles.length > 0) {
+                      return true;
+                    }
+
+                    if (bodyText.includes('you have joined the call') ||
+                        bodyText.includes('estás en la llamada') ||
+                        bodyText.includes('du nimmst an diesem anruf teil') ||
+                        bodyText.includes('se unieron participantes externos') ||
+                        bodyText.includes('people in the call') ||
+                        bodyText.includes('personas en la llamada')) {
+                      return true;
+                    }
+
+                    return false;
+                  } catch {
+                    return false;
                   }
-                } catch (e) {
-                  this._logger.error('Error checking participant visibility', { error: e });
+                }).catch(() => false);
+
+                if (participantCountDetected) {
+                  this._logger.info('Google Meet Bot is entering the meeting...', { userId, teamId, elapsedMs });
+                  clearInterval(waitInterval);
+                  clearTimeout(waitTimeout);
+                  resolveWaiting(true);
                   return;
                 }
-              }              
-            }
 
-            try {
-              const deniedText = await this.page.getByText(GOOGLE_REQUEST_DENIED);
-              if (await deniedText.count() > 0 && await deniedText.isVisible()) {
-                botWasDeniedAccess = true;
+                this._logger.info('Waiting for admission into Google Meet (host has not admitted yet)...', { userId, teamId, elapsedMs });
+                return;
               }
+
+              // Ghost-click guard & 12s diagnostic telemetry when Meet neither entered Lobby Mode nor the call
+              if (elapsedMs >= 12000) {
+                if (domSnapshot.joinBtnStillVisible && !retriedGhostClick) {
+                  retriedGhostClick = true;
+                  this._logger.warn('Join button still visible 12s after click without Lobby Mode; retrying native click...', {
+                    elapsedMs,
+                    currentUrl,
+                    snippet: domSnapshot.snippet,
+                  });
+                  await clickAskToJoinButton(`ghost_retry=${joinRequestAttempt}`).catch(() => false);
+                  return;
+                }
+
+                if (!loggedUnrecognized12s) {
+                  loggedUnrecognized12s = true;
+                  this._logger.warn('Still not in Lobby Mode after 12s; capturing Meet state snippet...', {
+                    elapsedMs,
+                    currentUrl,
+                    joinRequestAttempt,
+                    snippet: domSnapshot.snippet,
+                  });
+                }
+              }
+            } catch (e) {
+              this._logger.error('wait error', { error: e });
             }
-            catch(e) {
-              //do nothing
-            }
-            if (botWasDeniedAccess) {
-              this._logger.info('Google Meet Bot is denied access to the meeting...', { userId, teamId });
-              clearInterval(waitInterval);
-              clearTimeout(waitTimeout);
-              resolveWaiting(false);
-            }
-          } catch(e) {
-            this._logger.error(
-              'wait error', { error: e }
-            );
-            // Do nothing
-          }
-        }, 2000);
-      });
+          }, 2000);
+        });
 
       const waitingAtLobbySuccess = await waitAtLobbyPromise;
       if (this.isCancelledWithoutSave) {
@@ -772,31 +838,32 @@ export class GoogleMeetBot extends MeetBotBase {
       }
 
       if (!waitingAtLobbySuccess) {
-        const bodyText = redirectedFromMeetBodyText ?? await this.page.evaluate(() => document.body.innerText);
+        const bodyText = redirectedFromMeetBodyText ?? await this.page.evaluate(() => document.body.innerText).catch(() => '');
+        const bodyLower = (bodyText || '').toLowerCase();
 
-        const userDenied = (bodyText || '')?.includes(GOOGLE_REQUEST_DENIED) || (bodyText || '')?.includes('rechazó tu solicitud') || (bodyText || '')?.includes('not allowed to join');
+        const userDenied = botWasDeniedInLobby || REQUEST_DENIED_PHRASES.some((phrase) => bodyLower.includes(phrase));
         const isWorkspaceHomepage = redirectedFromMeetUrl?.includes('workspace.google.com');
 
         this._logger.error('Cant finish wait at the lobby check', {
           userDenied,
+          blockedWhileJoining,
           isWorkspaceHomepage,
           waitingAtLobbySuccess,
           redirectedFromMeetUrl,
           lobbyRequestTimedOut,
           joinRequestAttempt,
           maxJoinRequestAttempts,
-          bodyText
+          bodySnippet: (bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 240)
         });
 
-        // In modern Google Meet, timing out in the lobby redirects to workspace.google.com/products/meet.
-        // We SHOULD retry knocking (up to 3 attempts) unless the host explicitly denied access!
-        const maxLobbyRetries = Math.min(3, maxJoinRequestAttempts);
+        const maxLobbyRetries = Math.min(5, maxJoinRequestAttempts);
         const shouldRetryJoinRequest = !userDenied &&
           joinRequestAttempt < maxLobbyRetries &&
-          (Boolean(redirectedFromMeetUrl) || lobbyRequestTimedOut || isWorkspaceHomepage);
+          (blockedWhileJoining || Boolean(redirectedFromMeetUrl) || lobbyRequestTimedOut || isWorkspaceHomepage || retriedGhostClick);
 
         if (shouldRetryJoinRequest) {
           this._logger.info(`Retrying lobby join request (attempt ${joinRequestAttempt + 1} of ${maxLobbyRetries})...`, {
+            blockedWhileJoining,
             redirectedFromMeetUrl,
             lobbyRequestTimedOut,
             isWorkspaceHomepage,
