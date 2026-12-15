@@ -9,6 +9,10 @@ import { globalJobStore } from '../lib/globalJobStore';
 import { RedisConsumerService } from '../connect/RedisConsumerService';
 import { activeBotRegistry } from '../lib/activeBots';
 import {
+  cancelInteractiveGoogleLogin,
+  getInteractiveGoogleLoginState,
+  performInteractiveGoogleLoginAction,
+  startInteractiveGoogleLogin,
   verifyGoogleStorageStateOnMeet,
   verifyInternalBotAuthSecret,
 } from '../services/botGoogleAuth';
@@ -177,6 +181,54 @@ app.post('/internal/google-auth/verify', async (req, res) => {
     const status = err?.statusCode === 409 ? 409 : 500;
     return res.status(status).json({ error: err?.message || 'Verification failed' });
   }
+});
+
+// Interactive remote Chrome login endpoints (driven by Admin UI inside VPS Chrome)
+app.post('/internal/google-auth/login/start', async (req, res) => {
+  if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+    return res.status(401).json({ error: 'Unauthorized internal request' });
+  }
+  try {
+    const result = await startInteractiveGoogleLogin();
+    return res.status(200).json(result);
+  } catch (err: any) {
+    const status = err?.statusCode === 409 ? 409 : 500;
+    return res.status(status).json({ error: err?.message || 'Failed starting remote login' });
+  }
+});
+
+app.get('/internal/google-auth/login/:sessionId/state', async (req, res) => {
+  if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+    return res.status(401).json({ error: 'Unauthorized internal request' });
+  }
+  try {
+    const result = await getInteractiveGoogleLoginState(String(req.params.sessionId));
+    return res.status(200).json(result);
+  } catch (err: any) {
+    const status = err?.statusCode === 404 ? 404 : 500;
+    return res.status(status).json({ error: err?.message || 'Failed inspecting remote login state' });
+  }
+});
+
+app.post('/internal/google-auth/login/:sessionId/action', async (req, res) => {
+  if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+    return res.status(401).json({ error: 'Unauthorized internal request' });
+  }
+  try {
+    const result = await performInteractiveGoogleLoginAction(String(req.params.sessionId), req.body || {});
+    return res.status(200).json(result);
+  } catch (err: any) {
+    const status = err?.statusCode === 404 ? 404 : 500;
+    return res.status(status).json({ error: err?.message || 'Failed performing remote login action' });
+  }
+});
+
+app.delete('/internal/google-auth/login/:sessionId', async (req, res) => {
+  if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+    return res.status(401).json({ error: 'Unauthorized internal request' });
+  }
+  await cancelInteractiveGoogleLogin(String(req.params.sessionId));
+  return res.status(200).json({ ok: true });
 });
 
 export const setGracefulShutdown = (val: number) =>

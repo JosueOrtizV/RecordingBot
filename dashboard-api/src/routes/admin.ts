@@ -448,4 +448,112 @@ router.delete('/bot-auth/session', async (req: Request, res: Response) => {
   }
 });
 
+async function handleRemoteLoginStateResponse(data: any, adminUserId: string) {
+  if (data?.status === 'completed' && data?.encryptedStorageState) {
+    const saved = await saveBotGoogleAuth(
+      {
+        mode: 'authenticated',
+        sessionStatus: 'active',
+        accountName: data.accountName || 'Cuenta Google Conectada',
+        accountEmail: data.accountEmail || null,
+        encryptedStorageState: data.encryptedStorageState,
+        lastVerifiedAt: new Date().toISOString(),
+        lastRefreshedAt: new Date().toISOString(),
+        lastError: null,
+      },
+      adminUserId
+    );
+    return {
+      status: 'completed' as const,
+      botAuth: toAdminBotAuthView(saved),
+    };
+  }
+  return data;
+}
+
+/**
+ * POST /api/admin/bot-auth/login/start
+ * Inicia una sesión interactiva de navegador en el servidor (sin IP jump ni cookies externas).
+ */
+router.post('/bot-auth/login/start', async (_req: Request, res: Response) => {
+  const meetingBotUrl = process.env.MEETING_BOT_URL || 'http://meeting-bot:3000';
+  try {
+    const resp = await fetch(`${meetingBotUrl}/internal/google-auth/login/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Secret': getInternalBotAuthSecret(),
+      },
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    res.status(resp.status).json(data);
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'No se pudo iniciar el navegador remoto del bot.' });
+  }
+});
+
+/**
+ * GET /api/admin/bot-auth/login/:sessionId/state
+ */
+router.get('/bot-auth/login/:sessionId/state', async (req: Request, res: Response) => {
+  const meetingBotUrl = process.env.MEETING_BOT_URL || 'http://meeting-bot:3000';
+  const sessionId = String(req.params.sessionId);
+  try {
+    const resp = await fetch(`${meetingBotUrl}/internal/google-auth/login/${encodeURIComponent(sessionId)}/state`, {
+      headers: { 'X-Internal-Secret': getInternalBotAuthSecret() },
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok) {
+      res.status(resp.status).json(data);
+      return;
+    }
+    res.json(await handleRemoteLoginStateResponse(data, req.user!.id));
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'No se pudo consultar el navegador remoto.' });
+  }
+});
+
+/**
+ * POST /api/admin/bot-auth/login/:sessionId/action
+ */
+router.post('/bot-auth/login/:sessionId/action', async (req: Request, res: Response) => {
+  const meetingBotUrl = process.env.MEETING_BOT_URL || 'http://meeting-bot:3000';
+  const sessionId = String(req.params.sessionId);
+  try {
+    const resp = await fetch(`${meetingBotUrl}/internal/google-auth/login/${encodeURIComponent(sessionId)}/action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Secret': getInternalBotAuthSecret(),
+      },
+      body: JSON.stringify(req.body || {}),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+    if (!resp.ok) {
+      res.status(resp.status).json(data);
+      return;
+    }
+    res.json(await handleRemoteLoginStateResponse(data, req.user!.id));
+  } catch (err: any) {
+    res.status(502).json({ error: err?.message || 'Error enviando acción al navegador remoto.' });
+  }
+});
+
+/**
+ * DELETE /api/admin/bot-auth/login/:sessionId
+ */
+router.delete('/bot-auth/login/:sessionId', async (req: Request, res: Response) => {
+  const meetingBotUrl = process.env.MEETING_BOT_URL || 'http://meeting-bot:3000';
+  const sessionId = String(req.params.sessionId);
+  try {
+    await fetch(`${meetingBotUrl}/internal/google-auth/login/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      headers: { 'X-Internal-Secret': getInternalBotAuthSecret() },
+    });
+  } catch {
+    // Ignore close failure
+  }
+  res.json({ ok: true });
+});
+
 export default router;

@@ -11,11 +11,14 @@ import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
 import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 
 function loadPlaywright() {
   const candidates = [
+    path.resolve(scriptDir, '../meeting-bot/node_modules/playwright'),
     path.resolve(process.cwd(), 'meeting-bot/node_modules/playwright'),
     path.resolve(process.cwd(), 'node_modules/playwright'),
     'playwright',
