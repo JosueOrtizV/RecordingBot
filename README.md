@@ -200,7 +200,22 @@ RecordingBot is built with strict adherence to privacy and data protection princ
 - **Minimal Scopes**: Requests only required OAuth scopes (`calendar.readonly`, `drive.file`, `userinfo.email`).
 - **No Model Training**: Transcripts and user data are never used to train third-party or generalized AI models.
 - **Token Isolation**: Refresh and access tokens are encrypted and isolated per user in PostgreSQL.
+- **Bot Google Session Isolation**: When configuring a dedicated Google account for Google Meet from the Admin panel, cookies are encrypted at rest in PostgreSQL using AES-256-GCM (never stored in git).
 - **Compliance**: Fully complies with the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
+
+---
+
+## 🤖 Optional: Dedicated Google Account for Meet Bot (Admin Panel)
+
+By default, RecordingBot joins Google Meet calls as an anonymous guest using each user's custom bot name. Because Google Meet sometimes delays or blocks anonymous guests from datacenter IPs, administrators can connect a dedicated Google account directly from **Admin → Gestión de Usuarios → Cuenta de Google del Bot**:
+
+1. Sign in to `https://meet.google.com` with your dedicated notetaker Google account (using either a browser cookie JSON export or the helper script below).
+2. Run locally (compatible with 2FA / Passkeys):
+   ```bash
+   node scripts/export-bot-session.mjs
+   ```
+3. Upload or paste the generated `bot-session.json` inside **Admin → Conectar Cuenta Google** and click **Guardar y Probar en Meet**.
+4. Switch globally between **Con Cuenta Google** and **Sin Cuenta (Invitado)** at any time, keeping **automatic bidirectional fallback** enabled so meetings still get recorded if either method hits a restriction.
 
 ---
 

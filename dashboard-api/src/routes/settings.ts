@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { requireAuth } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { getUserDriveFolderId } from '../services/googleAuth.js';
+import { getStoredBotGoogleAuth, toPublicBotAuthSummary } from '../services/botGoogleAuth.js';
 
 const router = Router();
 
@@ -31,6 +32,7 @@ router.get('/', requireAuth, async (req: Request, res: Response) => {
     res.json({
       botDisplayName: userRow.bot_display_name || defaultBotName,
       settings,
+      botAuthSummary: toPublicBotAuthSummary(await getStoredBotGoogleAuth()),
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });

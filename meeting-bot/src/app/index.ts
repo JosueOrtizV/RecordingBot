@@ -8,10 +8,14 @@ import zoomRouter from './zoom';
 import { globalJobStore } from '../lib/globalJobStore';
 import { RedisConsumerService } from '../connect/RedisConsumerService';
 import { activeBotRegistry } from '../lib/activeBots';
+import {
+  verifyGoogleStorageStateOnMeet,
+  verifyInternalBotAuthSecret,
+} from '../services/botGoogleAuth';
 
 const app = express();
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // Initialize Redis consumer service
 export const redisConsumerService = new RedisConsumerService();
@@ -153,6 +157,25 @@ app.post('/bot/:botId/resume', async (req, res) => {
       success: false,
       error: err?.message || 'Error al reanudar bot',
     });
+  }
+});
+
+// Internal endpoint to verify Google Meet session cookies from dashboard-api Admin panel
+app.post('/internal/google-auth/verify', async (req, res) => {
+  if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+    return res.status(401).json({ error: 'Unauthorized internal request' });
+  }
+  const { encryptedStorageState } = req.body || {};
+  if (!encryptedStorageState || typeof encryptedStorageState !== 'string') {
+    return res.status(400).json({ error: 'Missing encryptedStorageState' });
+  }
+
+  try {
+    const result = await verifyGoogleStorageStateOnMeet(encryptedStorageState);
+    return res.status(200).json(result);
+  } catch (err: any) {
+    const status = err?.statusCode === 409 ? 409 : 500;
+    return res.status(status).json({ error: err?.message || 'Verification failed' });
   }
 });
 

@@ -11,7 +11,8 @@ import { browserLogCaptureCallback } from '../util/logger';
 import { getWaitingPromise } from '../lib/promise';
 import { retryActionWithWait } from '../util/resilience';
 import { uploadDebugImage } from '../services/bugService';
-import createBrowserContext, { isExternalBrowserContext, rotateExternalBrowserPage } from '../lib/chromium';
+import createBrowserContext, { isExternalBrowserContext, switchExternalBrowserContext } from '../lib/chromium';
+import { getBotGoogleAuthRuntimeConfig, reportBotGoogleAuthUpdate } from '../services/botGoogleAuth';
 import { GOOGLE_LOBBY_MODE_HOST_TEXT, GOOGLE_REQUEST_DENIED, GOOGLE_REQUEST_TIMEOUT } from '../constants';
 import { getRecordingMimeTypesForExtension } from '../lib/recording';
 import { getGoogleMeetDisplayName } from '../util/googleMeetDisplayName';
@@ -35,6 +36,7 @@ export class GoogleMeetBot extends MeetBotBase {
   private activeCaptionTask: CaptionTask | null = null;
   private pauseStartedAtMs?: number;
   private totalPausedMs: number = 0;
+  private joinedWithAuth: boolean = false;
 
   private trackPausedState(paused: boolean): void {
     if (paused) {
@@ -265,7 +267,27 @@ export class GoogleMeetBot extends MeetBotBase {
   private async joinMeeting({ url, name, teamId, userId, eventId, botId, pushState, uploader, recordingMode, meetingTitle }: JoinParams & { pushState(state: BotStatus): void }): Promise<void> {
     this._logger.info('Launching browser...');
 
-    this.page = await createBrowserContext(url, this._correlationId, 'google', this.currentSlot?.cdpUrl);
+    const runtimeAuth = await getBotGoogleAuthRuntimeConfig();
+    let usingAuth = runtimeAuth.mode === 'authenticated' && Boolean(runtimeAuth.storageState);
+    let authFallbackConsumed = false;
+    let anonFallbackConsumed = false;
+    this.joinedWithAuth = false;
+
+    this._logger.info('Resolved Google Meet join auth configuration...', {
+      configuredMode: runtimeAuth.mode,
+      startingWithAuth: usingAuth,
+      fallbackEnabled: runtimeAuth.fallbackEnabled,
+      hasSession: Boolean(runtimeAuth.storageState),
+      sessionStatus: runtimeAuth.sessionStatus,
+    });
+
+    this.page = await createBrowserContext(
+      url,
+      this._correlationId,
+      'google',
+      this.currentSlot?.cdpUrl,
+      usingAuth ? runtimeAuth.storageState : null
+    );
 
     // Force Spanish Mexico UI language so captions default to Spanish Mexico
     const meetUrl = new URL(url);
@@ -339,32 +361,18 @@ export class GoogleMeetBot extends MeetBotBase {
     ];
 
     const JOIN_BUTTON_TEXTS = [
+      'Solicitar unirse',
+      'Unirse ahora',
+      'Solicitar unirse de nuevo',
       'Ask to join',
       'Join now',
       'Join anyway',
-      'Solicitar unirse',
-      'Unirse ahora',
       'Teilnahme erbitten',
       'Jetzt teilnehmen',
       'Trotzdem teilnehmen',
     ];
 
     const clickContinueAsGuestIfPresent = async () => {
-      const guestLocator = this.page
-        .locator('button, [role="button"]')
-        .filter({ hasText: /Continuar como invitado|Continue as guest|Als Gast fortfahren/i })
-        .first();
-
-      if (await guestLocator.isVisible({ timeout: 400 }).catch(() => false)) {
-        try {
-          await guestLocator.click({ timeout: 2000 });
-          this._logger.info('Clicked "Continue as guest / Continuar como invitado" button...');
-          return true;
-        } catch {
-          // Fall back to DOM click below
-        }
-      }
-
       const clicked = await this.page.evaluate(() => {
         const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
         const guestBtn = btns.find((el) => {
@@ -382,23 +390,27 @@ export class GoogleMeetBot extends MeetBotBase {
 
       if (clicked) {
         this._logger.info('Clicked "Continue as guest / Continuar como invitado" button...');
+        return true;
       }
-      return clicked;
+
+      const guestLocator = this.page
+        .locator('button, [role="button"]')
+        .filter({ hasText: /Continuar como invitado|Continue as guest|Als Gast fortfahren/i })
+        .first();
+      if (await guestLocator.isVisible({ timeout: 400 }).catch(() => false)) {
+        try {
+          await guestLocator.click({ timeout: 2000 });
+          this._logger.info('Clicked "Continue as guest / Continuar como invitado" button...');
+          return true;
+        } catch {
+          // Ignore
+        }
+      }
+      return false;
     };
 
     const clickAskToJoinButton = async (attemptLabel: string): Promise<boolean> => {
       for (const text of JOIN_BUTTON_TEXTS) {
-        try {
-          const button = this.page.locator('button', { hasText: new RegExp(text, 'i') }).first();
-          if (await button.isVisible({ timeout: 1000 }).catch(() => false) && await button.isEnabled({ timeout: 1000 }).catch(() => false)) {
-            await button.click({ timeout: 3000 });
-            this._logger.info(`Success clicked using "${text}" action (${attemptLabel})...`);
-            return true;
-          }
-        } catch {
-          // Try DOM click fallback
-        }
-
         try {
           const clickedByDomText = await this.page.evaluate((buttonText) => {
             const buttons = Array.from(document.querySelectorAll('button'));
@@ -415,65 +427,154 @@ export class GoogleMeetBot extends MeetBotBase {
           }, text);
 
           if (clickedByDomText) {
-            this._logger.info(`Success clicked using "${text}" DOM fallback (${attemptLabel})...`);
+            this._logger.info(`Success clicked using "${text}" action (${attemptLabel})...`);
             return true;
           }
-        } catch (err) {
+
+          const button = this.page.locator('button', { hasText: new RegExp(text, 'i') }).first();
+          if (await button.isVisible({ timeout: 800 }).catch(() => false) && await button.isEnabled({ timeout: 800 }).catch(() => false)) {
+            await button.click({ timeout: 2500 });
+            this._logger.info(`Success clicked using "${text}" locator fallback (${attemptLabel})...`);
+            return true;
+          }
+        } catch {
           this._logger.warn(`Unable to click using "${text}" action...`);
         }
       }
       return false;
     };
 
-    const waitForPreJoinReady = async (timeoutMs = 15000): Promise<'ready' | 'blocked' | 'redirected' | 'timeout'> => {
+    type PreJoinState = 'ready_anon' | 'ready_auth' | 'auth_expired' | 'sign_in_required' | 'blocked' | 'redirected' | 'timeout';
+
+    const waitForPreJoinReady = async (timeoutMs = 18000): Promise<PreJoinState> => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         const currentUrl = this.page.url();
         if (!currentUrl.includes('meet.google.com')) {
+          if (currentUrl.includes('accounts.google.com')) {
+            return usingAuth ? 'auth_expired' : 'sign_in_required';
+          }
           return 'redirected';
         }
 
         await clickContinueWithoutDevicesIfPresent(400);
-        const clickedGuest = await clickContinueAsGuestIfPresent();
-        if (clickedGuest) {
-          await this.page.waitForTimeout(700);
+        if (!usingAuth) {
+          const clickedGuest = await clickContinueAsGuestIfPresent();
+          if (clickedGuest) {
+            await this.page.waitForTimeout(700);
+          }
         }
 
-        const state = await this.page.evaluate((blockedPhrases) => {
-          const bodyTxt = document.body?.innerText || '';
-          const bodyLower = bodyTxt.toLowerCase();
-          const blocked = blockedPhrases.some((phrase) => bodyLower.includes(phrase));
-          if (blocked) return { blocked: true, nameVisible: false };
-          const inp = document.querySelector('input[type="text"]') as HTMLInputElement | null;
-          if (!inp) return { blocked: false, nameVisible: false };
-          const rect = inp.getBoundingClientRect();
-          const stillPreparing = /Preparando la llamada|Getting ready/i.test(bodyTxt);
-          return { blocked: false, nameVisible: rect.width > 0 && rect.height > 0 && !stillPreparing };
-        }, BLOCKED_PREJOIN_PHRASES).catch(() => ({ blocked: false, nameVisible: false }));
+        const state = await this.page.evaluate(
+          ({ blockedPhrases, joinButtonTexts, isAuthMode }) => {
+            const bodyTxt = document.body?.innerText || '';
+            const bodyLower = bodyTxt.toLowerCase();
+            const blocked = blockedPhrases.some((phrase: string) => bodyLower.includes(phrase));
+            if (blocked) return { status: 'blocked' as const };
 
-        if (state.blocked) return 'blocked';
-        if (state.nameVisible) return 'ready';
+            const stillPreparing = /Preparando la llamada|Getting ready/i.test(bodyTxt);
+            if (stillPreparing) return { status: 'pending' as const };
+
+            const inp = document.querySelector('input[type="text"]') as HTMLInputElement | null;
+            const inpRect = inp ? inp.getBoundingClientRect() : null;
+            const nameVisible = Boolean(inpRect && inpRect.width > 0 && inpRect.height > 0);
+
+            if (isAuthMode) {
+              const hasSignInOrGuest = Array.from(document.querySelectorAll('a, button, [role="button"]')).some((el) => {
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                const txt = ((el as HTMLElement).innerText || el.textContent || '').trim();
+                return /^(Acceder|Iniciar sesión|Sign in)$/i.test(txt) ||
+                  /Continuar como invitado|Continue as guest|Als Gast fortfahren/i.test(txt);
+              });
+              if (nameVisible || hasSignInOrGuest) {
+                return { status: 'auth_expired' as const };
+              }
+
+              const hasJoinButton = Array.from(document.querySelectorAll('button')).some((btn) => {
+                const rect = btn.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0 || btn.disabled) return false;
+                const txt = (btn.innerText || '').toLowerCase();
+                return joinButtonTexts.some((jt: string) => txt.includes(jt.toLowerCase()));
+              });
+              if (hasJoinButton) {
+                return { status: 'ready_auth' as const };
+              }
+              return { status: 'pending' as const };
+            }
+
+            if (nameVisible) {
+              return { status: 'ready_anon' as const };
+            }
+            return { status: 'pending' as const };
+          },
+          { blockedPhrases: BLOCKED_PREJOIN_PHRASES, joinButtonTexts: JOIN_BUTTON_TEXTS, isAuthMode: usingAuth }
+        ).catch(() => ({ status: 'pending' as const }));
+
+        if (state.status !== 'pending') {
+          return state.status;
+        }
         await this.page.waitForTimeout(600);
       }
 
       return 'timeout';
     };
 
-    const reloadWithFreshSession = async (reason: string, preferRotateContext: boolean, delayMs: number): Promise<void> => {
-      if (preferRotateContext && isExternalBrowserContext(this.page.context())) {
-        const rotatedPage = await rotateExternalBrowserPage(this.page, this._correlationId);
-        if (rotatedPage) {
-          this.page = rotatedPage;
-          this._logger.info('Rotated to clean external Chrome CDP context before retry...', { reason });
-        }
+    // Keep the SAME BrowserContext across same-mode retries so Google cookies stay warm.
+    // Visiting workspace.google.com briefly refreshes .google.com cookies before re-entering Meet.
+    const reloadInSameContext = async (reason: string, warmWorkspace: boolean, delayMs: number): Promise<void> => {
+      if (warmWorkspace) {
+        this._logger.info('Warming .google.com session cookies in same context via workspace.google.com...', { reason });
+        await this.page.goto('https://workspace.google.com/products/meet/?hl=es-MX', { waitUntil: 'domcontentloaded' }).catch(() => {});
+        await this.page.waitForTimeout(2500 + Math.floor(Math.random() * 1000));
+      } else {
+        await this.page.waitForTimeout(delayMs + Math.floor(Math.random() * 1000));
       }
-      const jitterMs = Math.floor(Math.random() * 1500);
-      await this.page.waitForTimeout(delayMs + jitterMs);
       await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
     };
 
-    const initialPreJoinState = await waitForPreJoinReady(20000);
-    if (initialPreJoinState === 'blocked' || initialPreJoinState === 'redirected') {
+    const switchAuthModeContext = async (targetAuth: boolean, reason: string): Promise<boolean> => {
+      const targetState = targetAuth ? runtimeAuth.storageState : null;
+      if (targetAuth && !targetState) return false;
+
+      if (targetAuth) {
+        authFallbackConsumed = true;
+      } else {
+        anonFallbackConsumed = true;
+      }
+      usingAuth = targetAuth;
+
+      this._logger.warn(`Switching Google Meet join mode to ${targetAuth ? 'authenticated' : 'anonymous'} fallback...`, {
+        reason,
+      });
+
+      const switchedPage = await switchExternalBrowserContext(this.page, this._correlationId, targetState);
+      if (switchedPage) {
+        this.page = switchedPage;
+      }
+      await this.page.waitForTimeout(1200);
+      await this.page.goto(finalUrl, { waitUntil: 'domcontentloaded' });
+      return true;
+    };
+
+    const initialPreJoinState = await waitForPreJoinReady(18000);
+    if (initialPreJoinState === 'auth_expired') {
+      this._logger.warn('Bot Google session appears expired during initial pre-join load.', { usingAuth });
+      reportBotGoogleAuthUpdate({
+        sessionStatus: 'expired',
+        lastError: 'La sesión de Google del bot expiró o mostró pantalla de inicio de sesión.',
+      }).catch(() => {});
+      if (runtimeAuth.fallbackEnabled && !anonFallbackConsumed) {
+        await switchAuthModeContext(false, 'initial_auth_expired');
+      }
+    } else if (initialPreJoinState === 'sign_in_required') {
+      if (runtimeAuth.fallbackEnabled && runtimeAuth.storageState && runtimeAuth.sessionStatus === 'active' && !authFallbackConsumed) {
+        await switchAuthModeContext(true, 'meeting_requires_sign_in');
+      } else {
+        this._logger.info('Exiting now as meeting requires sign in...', { userId, teamId });
+        throw new UnsupportedMeetingError('Meeting requires sign in', 'SIGN_IN_PAGE');
+      }
+    } else if (initialPreJoinState === 'blocked' || initialPreJoinState === 'redirected') {
       this._logger.info('Initial Meet load showed blocked/redirected screen; will recover in join loop...', {
         initialPreJoinState,
       });
@@ -508,9 +609,13 @@ export class GoogleMeetBot extends MeetBotBase {
     };
 
     const googleMeetPageStatus = await verifyItIsOnGoogleMeetPage();
-    if (googleMeetPageStatus === 'SIGN_IN_PAGE') {
-      this._logger.info('Exiting now as meeting requires sign in...', { googleMeetPageStatus, userId, teamId });
-      throw new UnsupportedMeetingError('Meeting requires sign in', googleMeetPageStatus);
+    if (googleMeetPageStatus === 'SIGN_IN_PAGE' && !usingAuth) {
+      if (runtimeAuth.fallbackEnabled && runtimeAuth.storageState && runtimeAuth.sessionStatus === 'active' && !authFallbackConsumed) {
+        await switchAuthModeContext(true, 'verify_page_sign_in_required');
+      } else {
+        this._logger.info('Exiting now as meeting requires sign in...', { googleMeetPageStatus, userId, teamId });
+        throw new UnsupportedMeetingError('Meeting requires sign in', googleMeetPageStatus);
+      }
     }
 
     if (googleMeetPageStatus === 'UNSUPPORTED_PAGE') {
@@ -529,12 +634,16 @@ export class GoogleMeetBot extends MeetBotBase {
 
     let joinedMeeting = false;
     const maxJoinRequestAttempts = Math.max(1, config.googleAnonymousJoinRequestAttempts);
-    const lobbyRetryBackoffsMs = [6000, 12000, 20000, 30000, 45000];
+    const lobbyRetryBackoffsMs = [4000, 8000, 12000, 18000, 25000];
+    let pendingAuthSwitch: { targetAuth: boolean; reason: string } | null = null;
     try {
       for (let joinRequestAttempt = 1; joinRequestAttempt <= maxJoinRequestAttempts; joinRequestAttempt++) {
-        if (joinRequestAttempt > 1) {
+        if (pendingAuthSwitch) {
+          await switchAuthModeContext(pendingAuthSwitch.targetAuth, pendingAuthSwitch.reason);
+          pendingAuthSwitch = null;
+        } else if (joinRequestAttempt > 1) {
           const retryDelayMs = lobbyRetryBackoffsMs[Math.min(joinRequestAttempt - 2, lobbyRetryBackoffsMs.length - 1)];
-          this._logger.info('Retrying anonymous Google Meet join request...', {
+          this._logger.info(`Retrying Google Meet join request (${usingAuth ? 'authenticated' : 'anonymous'})...`, {
             joinRequestAttempt,
             maxJoinRequestAttempts,
             retryDelayMs,
@@ -542,49 +651,91 @@ export class GoogleMeetBot extends MeetBotBase {
             teamId
           });
 
-          await reloadWithFreshSession(`lobby_retry_${joinRequestAttempt}`, true, retryDelayMs);
+          await reloadInSameContext(`lobby_retry_${joinRequestAttempt}`, !usingAuth, retryDelayMs);
         }
 
-        this._logger.info('Waiting for the input field to be visible...', {
+        this._logger.info(`Waiting for Meet pre-join to be ready (${usingAuth ? 'authenticated' : 'anonymous'})...`, {
           joinRequestAttempt,
           maxJoinRequestAttempts
         });
 
-        let nameInputReady = false;
+        let preJoinReadyType: 'ready_auth' | 'ready_anon' | null = null;
         const maxPreJoinAttempts = 5;
         for (let preJoinAttempt = 1; preJoinAttempt <= maxPreJoinAttempts; preJoinAttempt++) {
           const preJoinState = await waitForPreJoinReady(15000);
-          if (preJoinState === 'ready') {
+          if (preJoinState === 'ready_auth') {
+            preJoinReadyType = 'ready_auth';
+            break;
+          }
+          if (preJoinState === 'ready_anon') {
             const visible = await this.page.locator(nameInputSelector).first().isVisible({ timeout: 2500 }).catch(() => false);
             if (visible) {
-              nameInputReady = true;
+              preJoinReadyType = 'ready_anon';
               break;
             }
           }
 
+          if (preJoinState === 'auth_expired') {
+            this._logger.warn('Google Meet pre-join detected expired bot Google session.', {
+              preJoinAttempt,
+              joinRequestAttempt,
+            });
+            reportBotGoogleAuthUpdate({
+              sessionStatus: 'expired',
+              lastError: 'La sesión de Google del bot expiró o pidió iniciar sesión.',
+            }).catch(() => {});
+            if (runtimeAuth.fallbackEnabled && !anonFallbackConsumed) {
+              await switchAuthModeContext(false, 'prejoin_auth_expired');
+              continue;
+            }
+            throw new UnsupportedMeetingError('La sesión Google del bot expiró', 'SIGN_IN_PAGE');
+          }
+
+          if (preJoinState === 'sign_in_required') {
+            if (runtimeAuth.fallbackEnabled && runtimeAuth.storageState && runtimeAuth.sessionStatus === 'active' && !authFallbackConsumed) {
+              await switchAuthModeContext(true, 'prejoin_sign_in_required');
+              continue;
+            }
+            throw new UnsupportedMeetingError('Meeting requires sign in', 'SIGN_IN_PAGE');
+          }
+
           const snippet = await this.page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 240)).catch(() => '');
-          this._logger.warn('Google Meet pre-join not ready; recovering quickly...', {
+          this._logger.warn('Google Meet pre-join not ready; recovering in same context...', {
             preJoinAttempt,
             maxPreJoinAttempts,
             preJoinState,
+            usingAuth,
             currentUrl: this.page.url(),
             joinRequestAttempt,
             snippet,
           });
 
           if (preJoinAttempt < maxPreJoinAttempts) {
-            await reloadWithFreshSession(`prejoin_${preJoinState}_${preJoinAttempt}`, preJoinAttempt >= 3, preJoinAttempt * 2500);
+            await reloadInSameContext(
+              `prejoin_${preJoinState}_${preJoinAttempt}`,
+              !usingAuth && preJoinState === 'blocked',
+              preJoinAttempt * 2000
+            );
           }
         }
 
-        if (!nameInputReady) {
+        if (!preJoinReadyType) {
           await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'text-input-field-wait', userId, this._logger, botId);
-          throw new Error('Unable to find Google Meet name input after fast pre-join retries');
+          throw new Error(
+            usingAuth
+              ? 'Unable to find Google Meet join button in authenticated mode'
+              : 'Unable to find Google Meet name input after fast pre-join retries'
+          );
         }
 
-        this._logger.info('Filling the input field with the name...');
-        await this.page.locator(nameInputSelector).first().fill(displayName);
-        await this.page.waitForTimeout(700 + Math.floor(Math.random() * 400));
+        if (preJoinReadyType === 'ready_anon') {
+          this._logger.info('Filling the input field with the name...');
+          await this.page.locator(nameInputSelector).first().fill(displayName);
+          await this.page.waitForTimeout(500 + Math.floor(Math.random() * 300));
+        } else {
+          this._logger.info('Authenticated Google Meet session ready; joining with dedicated bot account...');
+          await this.page.waitForTimeout(400);
+        }
 
         await retryActionWithWait(
           'Clicking the "Ask to join" button',
@@ -838,6 +989,7 @@ export class GoogleMeetBot extends MeetBotBase {
       }
       if (waitingAtLobbySuccess) {
         joinedMeeting = true;
+        this.joinedWithAuth = preJoinReadyType === 'ready_auth';
         break;
       }
 
@@ -847,11 +999,14 @@ export class GoogleMeetBot extends MeetBotBase {
 
         const userDenied = botWasDeniedInLobby || REQUEST_DENIED_PHRASES.some((phrase) => bodyLower.includes(phrase));
         const isWorkspaceHomepage = redirectedFromMeetUrl?.includes('workspace.google.com');
+        const redirectedToLogin = Boolean(redirectedFromMeetUrl?.includes('accounts.google.com'));
 
         this._logger.error('Cant finish wait at the lobby check', {
+          usingAuth,
           userDenied,
           blockedWhileJoining,
           isWorkspaceHomepage,
+          redirectedToLogin,
           waitingAtLobbySuccess,
           redirectedFromMeetUrl,
           lobbyRequestTimedOut,
@@ -860,6 +1015,31 @@ export class GoogleMeetBot extends MeetBotBase {
           bodySnippet: (bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 240)
         });
 
+        // If authenticated session failed/expired, mark expired and fall back cleanly to anonymous mode
+        if (usingAuth && !userDenied) {
+          if (redirectedToLogin || blockedWhileJoining || isWorkspaceHomepage) {
+            reportBotGoogleAuthUpdate({
+              sessionStatus: redirectedToLogin ? 'expired' : 'error',
+              lastError: redirectedToLogin
+                ? 'La sesión de Google del bot expiró al intentar entrar.'
+                : 'Google Meet bloqueó temporalmente la cuenta del bot.',
+            }).catch(() => {});
+
+            if (runtimeAuth.fallbackEnabled && !anonFallbackConsumed && joinRequestAttempt < maxJoinRequestAttempts) {
+              pendingAuthSwitch = { targetAuth: false, reason: redirectedToLogin ? 'lobby_auth_expired' : 'lobby_auth_blocked' };
+              continue;
+            }
+          }
+        }
+
+        // If anonymous mode gets blocked 2+ times (or requires sign in) and an active Google account exists, fall back cleanly to authenticated mode!
+        if (!usingAuth && !userDenied && runtimeAuth.fallbackEnabled && runtimeAuth.storageState && runtimeAuth.sessionStatus === 'active' && !authFallbackConsumed) {
+          if ((redirectedToLogin || ((blockedWhileJoining || isWorkspaceHomepage) && joinRequestAttempt >= 2)) && joinRequestAttempt < maxJoinRequestAttempts) {
+            pendingAuthSwitch = { targetAuth: true, reason: redirectedToLogin ? 'lobby_sign_in_required' : 'lobby_anon_blocked_fallback' };
+            continue;
+          }
+        }
+
         const maxLobbyRetries = Math.min(5, maxJoinRequestAttempts);
         const shouldRetryJoinRequest = !userDenied &&
           joinRequestAttempt < maxLobbyRetries &&
@@ -867,6 +1047,7 @@ export class GoogleMeetBot extends MeetBotBase {
 
         if (shouldRetryJoinRequest) {
           this._logger.info(`Retrying lobby join request (attempt ${joinRequestAttempt + 1} of ${maxLobbyRetries})...`, {
+            usingAuth,
             blockedWhileJoining,
             redirectedFromMeetUrl,
             lobbyRequestTimedOut,
@@ -2049,6 +2230,20 @@ Comandos de chat disponibles:
     }
 
     const context = this.page.context();
+    if (this.joinedWithAuth && !this.isCancelledWithoutSave) {
+      try {
+        const refreshedState = await context.storageState();
+        if (refreshedState?.cookies?.length) {
+          await reportBotGoogleAuthUpdate({
+            sessionStatus: 'active',
+            storageState: refreshedState,
+          });
+        }
+      } catch (refreshErr) {
+        this._logger.warn('[BotGoogleAuth] Failed refreshing storageState after call (non-fatal):', refreshErr);
+      }
+    }
+
     // For an external CDP browser (the chrome-cdp sidecar), browser.close() only
     // disconnects Playwright — it leaves the Meet tab open, so the bot stays in
     // the call. Close the page (tab) instead, which leaves the meeting and keeps

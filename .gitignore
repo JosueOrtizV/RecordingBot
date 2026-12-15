@@ -29,6 +29,9 @@ _tempvideo/
 .chrome/
 chrome-data/
 *.sock
+bot-session*.json
+*storage-state*.json
+*storageState*.json
 
 # Logs & debugging
 logs/

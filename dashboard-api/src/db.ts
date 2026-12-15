@@ -35,4 +35,12 @@ export async function ensureDatabaseSchema(): Promise<void> {
   await pool.query(
     `ALTER TABLE recordings ADD COLUMN IF NOT EXISTS source VARCHAR(20) DEFAULT 'bot';`
   );
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key VARCHAR(100) PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_by UUID REFERENCES users(id) ON DELETE SET NULL
+    );
+  `);
 }

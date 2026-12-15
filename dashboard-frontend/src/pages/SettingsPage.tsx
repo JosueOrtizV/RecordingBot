@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import { fetchApi } from '../api/client';
-import { BlocklistItem } from '../types';
+import { BlocklistItem, PublicBotAuthSummary } from '../types';
 import { showToast, showConfirm } from '../utils/swal';
 import {
   Settings,
@@ -92,6 +92,7 @@ export const SettingsPage: React.FC = () => {
 
   // Blocklist states
   const [blocklist, setBlocklist] = useState<BlocklistItem[]>([]);
+  const [botAuthSummary, setBotAuthSummary] = useState<PublicBotAuthSummary | null>(null);
   const [loadingBlocklist, setLoadingBlocklist] = useState(true);
   const [newMatchType, setNewMatchType] = useState<'title_contains' | 'url' | 'event_id'>('title_contains');
   const [newMatchValue, setNewMatchValue] = useState('');
@@ -124,6 +125,13 @@ export const SettingsPage: React.FC = () => {
 
   useEffect(() => {
     loadBlocklist();
+    fetchApi<{ botAuthSummary?: PublicBotAuthSummary }>('/api/settings')
+      .then((res) => {
+        if (res.botAuthSummary) {
+          setBotAuthSummary(res.botAuthSummary);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -222,6 +230,14 @@ export const SettingsPage: React.FC = () => {
                 <Bot className="w-4 h-4 text-sky-500" />
                 Nombre del Bot en la Llamada
               </label>
+              {botAuthSummary?.mode === 'authenticated' && botAuthSummary.hasActiveAccount && (
+                <div className="mb-2.5 p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-start gap-2">
+                  <Info className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    Actualmente el administrador tiene activo el modo <strong>Con Cuenta Google</strong>: el bot entrará a tus reuniones como <strong>{botAuthSummary.accountName || 'Cuenta del Bot'}</strong>. El nombre que guardes aquí se usará como respaldo anónimo o si se cambia a modo Sin Cuenta.
+                  </span>
+                </div>
+              )}
               <input
                 type="text"
                 value={botDisplayName}
@@ -231,7 +247,9 @@ export const SettingsPage: React.FC = () => {
                 required
               />
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                El nombre con el que el bot aparecerá en la lista de participantes de Google Meet (por defecto: Tu Nombre's Notetaker).
+                {botAuthSummary?.mode === 'anonymous' && botAuthSummary.hasActiveAccount
+                  ? 'Modo Sin Cuenta activo: el bot usará este nombre (con cuenta Google configurada como respaldo automático).'
+                  : "El nombre con el que el bot aparecerá en la lista de participantes de Google Meet (por defecto: Tu Nombre's Notetaker)."}
               </p>
             </div>
 

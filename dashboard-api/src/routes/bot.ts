@@ -4,6 +4,11 @@ import { requireAuth } from '../middleware/auth.js';
 import { query } from '../db.js';
 import { config } from '../config.js';
 import { pushMeetingJob, getQueueStats, removePendingMeetingJob } from '../services/redisService.js';
+import {
+  getStoredBotGoogleAuth,
+  saveBotGoogleAuth,
+  verifyInternalBotAuthSecret,
+} from '../services/botGoogleAuth.js';
 
 const router = Router();
 
@@ -700,6 +705,53 @@ router.post('/recordings/:id/resume', requireAuth, async (req: Request, res: Res
   } catch (err: any) {
     console.error('Error resuming recording:', err);
     res.status(500).json({ error: err?.message || 'Error al reanudar grabación.' });
+  }
+});
+
+/**
+ * POST /api/bot/internal/google-auth-report
+ * Endpoint interno para que meeting-bot reporte expiración o cookies refrescadas.
+ */
+router.post('/internal/google-auth-report', async (req: Request, res: Response) => {
+  try {
+    if (!verifyInternalBotAuthSecret(req.header('x-internal-secret'))) {
+      res.status(401).json({ error: 'Acceso interno no autorizado.' });
+      return;
+    }
+
+    const { sessionStatus, encryptedStorageState, accountName, accountEmail, lastError } = req.body || {};
+    const current = await getStoredBotGoogleAuth();
+    if (!current.encryptedStorageState && sessionStatus === 'expired') {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+
+    const patch: Record<string, any> = {};
+    if (sessionStatus === 'active' || sessionStatus === 'expired' || sessionStatus === 'error') {
+      patch.sessionStatus = sessionStatus;
+    }
+    if (typeof encryptedStorageState === 'string' && encryptedStorageState.length > 0) {
+      patch.encryptedStorageState = encryptedStorageState;
+      patch.lastRefreshedAt = new Date().toISOString();
+    }
+    if (typeof accountName === 'string' && accountName.trim()) {
+      patch.accountName = accountName.trim();
+    }
+    if (typeof accountEmail === 'string' && accountEmail.trim()) {
+      patch.accountEmail = accountEmail.trim();
+    }
+    if (sessionStatus === 'active') {
+      patch.lastVerifiedAt = new Date().toISOString();
+      patch.lastError = null;
+    } else if (typeof lastError === 'string') {
+      patch.lastError = lastError.slice(0, 300);
+    }
+
+    await saveBotGoogleAuth(patch, null);
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[Internal BotAuth Report] Error:', err);
+    res.status(500).json({ error: 'Error al guardar reporte de sesión del bot.' });
   }
 });
 

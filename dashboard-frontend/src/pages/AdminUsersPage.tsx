@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { fetchApi } from '../api/client';
 import { AdminUser, AdminStats } from '../types';
 import { showToast } from '../utils/swal';
+import { AdminBotAuthPanel } from '../components/AdminBotAuthPanel';
 import {
   Users,
   Shield,
@@ -184,6 +185,9 @@ export const AdminUsersPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {/* Global Google Meet Bot Account Configuration */}
+      <AdminBotAuthPanel />
 
 
       {/* Stat Cards */}

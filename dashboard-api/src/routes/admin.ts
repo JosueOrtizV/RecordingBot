@@ -1,6 +1,14 @@
 import { Router, Request, Response } from 'express';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { query } from '../db.js';
+import {
+  encryptStorageState,
+  getInternalBotAuthSecret,
+  getStoredBotGoogleAuth,
+  normalizeGoogleStorageState,
+  saveBotGoogleAuth,
+  toAdminBotAuthView,
+} from '../services/botGoogleAuth.js';
 
 const router = Router();
 
@@ -184,6 +192,259 @@ router.patch('/users/:id/role', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('Error updating user role:', err);
     res.status(500).json({ error: 'Error al actualizar el rol del usuario.' });
+  }
+});
+
+async function runLiveSessionVerification(
+  encryptedStorageState: string,
+  updatedBy?: string | null
+): Promise<{
+  ok: boolean;
+  valid: boolean;
+  sessionStatus: 'active' | 'expired' | 'error';
+  accountName: string | null;
+  accountEmail: string | null;
+  message: string;
+}> {
+  const meetingBotUrl = process.env.MEETING_BOT_URL || 'http://meeting-bot:3000';
+  try {
+    const resp = await fetch(`${meetingBotUrl}/internal/google-auth/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Secret': getInternalBotAuthSecret(),
+      },
+      body: JSON.stringify({ encryptedStorageState }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as any;
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        valid: false,
+        sessionStatus: 'error',
+        accountName: null,
+        accountEmail: null,
+        message: data.error || `Error de verificación (${resp.status})`,
+      };
+    }
+
+    const sessionStatus: 'active' | 'expired' = data.valid ? 'active' : 'expired';
+    const nextEncrypted =
+      typeof data.encryptedStorageState === 'string' && data.encryptedStorageState
+        ? data.encryptedStorageState
+        : encryptedStorageState;
+
+    await saveBotGoogleAuth(
+      {
+        sessionStatus,
+        accountName: data.accountName || null,
+        accountEmail: data.accountEmail || null,
+        encryptedStorageState: nextEncrypted,
+        lastVerifiedAt: new Date().toISOString(),
+        ...(data.valid ? { lastRefreshedAt: new Date().toISOString(), lastError: null } : { lastError: data.message || 'Sesión expirada en Google Meet' }),
+      },
+      updatedBy
+    );
+
+    return {
+      ok: true,
+      valid: Boolean(data.valid),
+      sessionStatus,
+      accountName: data.accountName || null,
+      accountEmail: data.accountEmail || null,
+      message: data.message || (data.valid ? 'Sesión verificada y activa.' : 'La sesión expiró o requiere iniciar sesión nuevamente.'),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      valid: false,
+      sessionStatus: 'error',
+      accountName: null,
+      accountEmail: null,
+      message: err?.message || 'No se pudo contactar a meeting-bot para verificar la sesión.',
+    };
+  }
+}
+
+/**
+ * GET /api/admin/bot-auth
+ * Devuelve el estado de la cuenta Google global del bot (sin exponer cookies ni secretos).
+ */
+router.get('/bot-auth', async (_req: Request, res: Response) => {
+  try {
+    const stored = await getStoredBotGoogleAuth();
+    res.json({ botAuth: toAdminBotAuthView(stored) });
+  } catch (err: any) {
+    console.error('Error fetching bot auth config:', err);
+    res.status(500).json({ error: 'Error al obtener la configuración de acceso del bot.' });
+  }
+});
+
+/**
+ * PUT /api/admin/bot-auth/config
+ * Cambia el modo global ('authenticated' | 'anonymous') y si se usa respaldo automático.
+ */
+router.put('/bot-auth/config', async (req: Request, res: Response) => {
+  try {
+    const { mode, fallbackEnabled } = req.body;
+    const current = await getStoredBotGoogleAuth();
+
+    if (mode !== undefined && mode !== 'authenticated' && mode !== 'anonymous') {
+      res.status(400).json({ error: 'Modo inválido. Debe ser "authenticated" o "anonymous".' });
+      return;
+    }
+
+    const nextMode = mode ?? current.mode;
+    if (nextMode === 'authenticated' && !current.encryptedStorageState) {
+      res.status(400).json({
+        error: 'Primero conecta una sesión de Google del bot antes de activar el modo Con Cuenta.',
+      });
+      return;
+    }
+
+    const nextFallback =
+      typeof fallbackEnabled === 'boolean' ? fallbackEnabled : current.fallbackEnabled;
+
+    const updated = await saveBotGoogleAuth(
+      {
+        mode: nextMode,
+        fallbackEnabled: nextFallback,
+      },
+      req.user!.id
+    );
+
+    console.log(
+      `[Admin] Bot Google Auth config updated by ${req.user!.email}: mode=${updated.mode}, fallback=${updated.fallbackEnabled}`
+    );
+
+    res.json({
+      success: true,
+      botAuth: toAdminBotAuthView(updated),
+    });
+  } catch (err: any) {
+    console.error('Error updating bot auth config:', err);
+    res.status(500).json({ error: 'Error al guardar la configuración del bot.' });
+  }
+});
+
+/**
+ * POST /api/admin/bot-auth/session
+ * Sube un JSON de storageState / cookies de Chrome, lo cifra con AES-256-GCM y lo verifica en Meet.
+ */
+router.post('/bot-auth/session', async (req: Request, res: Response) => {
+  try {
+    const { sessionJson, accountLabel, activateMode, verifyNow } = req.body;
+    const normalized = normalizeGoogleStorageState(sessionJson);
+    const encrypted = encryptStorageState(normalized);
+
+    const shouldVerify = verifyNow !== false;
+    const initialMode = activateMode === false ? (await getStoredBotGoogleAuth()).mode : 'authenticated';
+
+    let saved = await saveBotGoogleAuth(
+      {
+        mode: initialMode,
+        encryptedStorageState: encrypted,
+        sessionStatus: 'active',
+        accountName: typeof accountLabel === 'string' && accountLabel.trim() ? accountLabel.trim() : null,
+        lastError: null,
+        lastRefreshedAt: new Date().toISOString(),
+      },
+      req.user!.id
+    );
+
+    let verification: Awaited<ReturnType<typeof runLiveSessionVerification>> | null = null;
+    if (shouldVerify) {
+      verification = await runLiveSessionVerification(encrypted, req.user!.id);
+      if (verification.ok && !verification.valid) {
+        // Keep anonymous fallback safe if uploaded cookies were already expired
+        saved = await saveBotGoogleAuth(
+          {
+            mode: 'anonymous',
+            sessionStatus: 'expired',
+            lastError: verification.message,
+          },
+          req.user!.id
+        );
+      } else {
+        saved = await getStoredBotGoogleAuth();
+      }
+    }
+
+    res.json({
+      success: true,
+      botAuth: toAdminBotAuthView(saved),
+      verification,
+    });
+  } catch (err: any) {
+    console.error('Error saving bot Google session:', err);
+    res.status(400).json({ error: err?.message || 'No se pudo procesar la sesión de Google proporcionada.' });
+  }
+});
+
+/**
+ * POST /api/admin/bot-auth/verify
+ * Prueba en vivo la sesión almacenada dentro de un slot libre de chrome-cdp.
+ */
+router.post('/bot-auth/verify', async (req: Request, res: Response) => {
+  try {
+    const current = await getStoredBotGoogleAuth();
+    if (!current.encryptedStorageState) {
+      res.status(400).json({ error: 'No hay ninguna sesión de Google guardada para verificar.' });
+      return;
+    }
+
+    const verification = await runLiveSessionVerification(current.encryptedStorageState, req.user!.id);
+    const updated = await getStoredBotGoogleAuth();
+
+    if (!verification.ok) {
+      res.status(409).json({
+        error: verification.message,
+        botAuth: toAdminBotAuthView(updated),
+      });
+      return;
+    }
+
+    res.json({
+      success: true,
+      verification,
+      botAuth: toAdminBotAuthView(updated),
+    });
+  } catch (err: any) {
+    console.error('Error verifying bot Google session:', err);
+    res.status(500).json({ error: 'Error al verificar la sesión del bot en Google Meet.' });
+  }
+});
+
+/**
+ * DELETE /api/admin/bot-auth/session
+ * Elimina la sesión Google del bot y vuelve a modo Sin Cuenta (Anónimo).
+ */
+router.delete('/bot-auth/session', async (req: Request, res: Response) => {
+  try {
+    const updated = await saveBotGoogleAuth(
+      {
+        mode: 'anonymous',
+        sessionStatus: 'unconfigured',
+        accountName: null,
+        accountEmail: null,
+        encryptedStorageState: null,
+        lastVerifiedAt: null,
+        lastRefreshedAt: null,
+        lastError: null,
+      },
+      req.user!.id
+    );
+
+    console.log(`[Admin] Bot Google session disconnected by ${req.user!.email}`);
+
+    res.json({
+      success: true,
+      botAuth: toAdminBotAuthView(updated),
+    });
+  } catch (err: any) {
+    console.error('Error disconnecting bot Google session:', err);
+    res.status(500).json({ error: 'Error al desconectar la cuenta del bot.' });
   }
 });
 

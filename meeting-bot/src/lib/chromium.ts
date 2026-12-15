@@ -64,13 +64,22 @@ function attachBrowserErrorHandlers(browser: Browser | null, context: BrowserCon
   });
 }
 
-async function openExternalGooglePage(browser: Browser, correlationId: string): Promise<Page> {
+async function openExternalGooglePage(
+  browser: Browser,
+  correlationId: string,
+  storageStateOverride?: any
+): Promise<Page> {
+  const storageStateOption =
+    storageStateOverride === null
+      ? undefined
+      : storageStateOverride !== undefined
+        ? storageStateOverride
+        : config.googleChromeStorageStatePath;
+
   const context = await browser.newContext({
     viewport: GOOGLE_VIEWPORT_SIZE,
     ignoreHTTPSErrors: true,
-    ...(config.googleChromeStorageStatePath ? {
-      storageState: config.googleChromeStorageStatePath,
-    } : {}),
+    ...(storageStateOption ? { storageState: storageStateOption } : {}),
   });
   externalBrowserContexts.add(context);
 
@@ -82,7 +91,15 @@ async function openExternalGooglePage(browser: Browser, correlationId: string): 
   return page;
 }
 
-export async function rotateExternalBrowserPage(currentPage: Page, correlationId: string): Promise<Page | null> {
+/**
+ * Switch an active external CDP page to a fresh context with a different auth mode
+ * (authenticated <-> anonymous fallback). Keep the SAME context across same-mode retries.
+ */
+export async function switchExternalBrowserContext(
+  currentPage: Page,
+  correlationId: string,
+  storageStateOverride: any
+): Promise<Page | null> {
   const currentContext = currentPage.context();
   const browser = currentContext?.browser();
   if (!isExternalBrowserContext(currentContext) || !browser || !browser.isConnected()) {
@@ -92,7 +109,20 @@ export async function rotateExternalBrowserPage(currentPage: Page, correlationId
   await currentPage.close().catch(() => {});
   await currentContext.close().catch(() => {});
 
-  return await openExternalGooglePage(browser, correlationId);
+  return await openExternalGooglePage(browser, correlationId, storageStateOverride);
+}
+
+export async function openTemporaryVerificationPage(
+  cdpUrl: string,
+  storageState: any,
+  correlationId: string
+): Promise<Page> {
+  const browser = await launchBrowserWithTimeout(
+    async () => await chromium.connectOverCDP(cdpUrl),
+    30000,
+    correlationId
+  );
+  return await openExternalGooglePage(browser, correlationId, storageState);
 }
 
 async function launchBrowserWithTimeout(launchFn: () => Promise<Browser>, timeoutMs: number, correlationId: string): Promise<Browser> {
@@ -161,7 +191,13 @@ async function launchPersistentContextWithTimeout(launchFn: () => Promise<Browse
   });
 }
 
-async function createBrowserContext(url: string, correlationId: string, botType: BotType = 'google', customCdpUrl?: string): Promise<Page> {
+async function createBrowserContext(
+  url: string,
+  correlationId: string,
+  botType: BotType = 'google',
+  customCdpUrl?: string,
+  storageStateOverride?: any
+): Promise<Page> {
   const size = { width: 1280, height: 720 };
   const browserWindowSize = { width: size.width, height: size.height + 80 };
 
@@ -258,7 +294,7 @@ async function createBrowserContext(url: string, correlationId: string, botType:
       correlationId
     );
 
-    const page = await openExternalGooglePage(browser, correlationId);
+    const page = await openExternalGooglePage(browser, correlationId, storageStateOverride);
 
     console.log(`${getCorrelationIdLog(correlationId)} External Chrome connected successfully!`);
 
@@ -319,10 +355,17 @@ async function createBrowserContext(url: string, correlationId: string, botType:
     correlationId
   );
 
+  const effectiveStorageState =
+    storageStateOverride === null
+      ? undefined
+      : storageStateOverride !== undefined
+        ? storageStateOverride
+        : config.googleChromeStorageStatePath;
+
   const context = await browser.newContext({
     ...contextOptions,
-    ...(config.googleChromeStorageStatePath && botType === 'google' ? {
-      storageState: config.googleChromeStorageStatePath,
+    ...(effectiveStorageState && botType === 'google' ? {
+      storageState: effectiveStorageState,
     } : {}),
   });
 

@@ -129,6 +129,16 @@ export class RedisMessageBroker extends EventEmitter {
     }
   }
 
+  async getValue(key: string): Promise<string | null> {
+    if (!this.meetbot?.isOpen) return null;
+    try {
+      const val = await this.meetbot.get(key);
+      return val === null ? null : String(val);
+    } catch {
+      return null;
+    }
+  }
+
   async quitClientGracefully() {
     try {
       if (this.meetbot?.isOpen) {

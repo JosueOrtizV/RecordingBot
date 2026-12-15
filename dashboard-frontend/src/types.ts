@@ -147,3 +147,26 @@ export interface RecordingStats {
   };
 }
 
+export type BotGoogleAuthMode = 'authenticated' | 'anonymous';
+export type BotSessionStatus = 'unconfigured' | 'active' | 'expired' | 'error';
+
+export interface AdminBotAuthView {
+  mode: BotGoogleAuthMode;
+  fallbackEnabled: boolean;
+  sessionStatus: BotSessionStatus;
+  accountName: string | null;
+  accountEmail: string | null;
+  hasSession: boolean;
+  lastVerifiedAt: string | null;
+  lastRefreshedAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface PublicBotAuthSummary {
+  mode: BotGoogleAuthMode;
+  fallbackEnabled: boolean;
+  accountName: string | null;
+  hasActiveAccount: boolean;
+}
+
