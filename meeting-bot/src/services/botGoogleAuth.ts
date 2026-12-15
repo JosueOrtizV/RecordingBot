@@ -3,7 +3,7 @@ import fs from 'fs';
 import axios from 'axios';
 import config from '../config';
 import messageBroker from '../connect/messageBroker';
-import { chromeSlotManager, ChromeSlot } from '../lib/chromeSlotManager';
+import { chromeSlotManager } from '../lib/chromeSlotManager';
 import { openTemporaryVerificationPage } from '../lib/chromium';
 
 export type BotGoogleAuthMode = 'authenticated' | 'anonymous';
@@ -18,17 +18,7 @@ export interface BotGoogleAuthRuntimeConfig {
   storageState: any | null;
 }
 
-interface InteractiveLoginSession {
-  id: string;
-  slot: ChromeSlot;
-  page: any;
-  lastActivityAt: number;
-  cleanupTimer: NodeJS.Timeout;
-}
-
 const BOT_GOOGLE_AUTH_REDIS_KEY = 'recordingbot:bot:google_auth_config';
-const LOGIN_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-let activeLoginSession: InteractiveLoginSession | null = null;
 
 function getEncryptionSecret(): string {
   return (
@@ -261,7 +251,7 @@ export async function verifyGoogleStorageStateOnMeet(encryptedStorageState: stri
         valid: false,
         accountName: null,
         accountEmail: null,
-        message: 'La sesión expiró o Google Meet la muestra sin iniciar sesión. Usa «Iniciar sesión aquí» para conectarla directo en el servidor.',
+        message: 'La sesión expiró o Google Meet la muestra sin iniciar sesión. Genera un nuevo bot-session.json con «node scripts/export-bot-session.mjs» y súbelo nuevamente.',
       };
     }
 
@@ -280,166 +270,5 @@ export async function verifyGoogleStorageStateOnMeet(encryptedStorageState: stri
       await ctx?.close().catch(() => {});
     }
     chromeSlotManager.releaseSlot(slot);
-  }
-}
-
-async function cleanupInteractiveLoginSession(session?: InteractiveLoginSession | null): Promise<void> {
-  const target = session || activeLoginSession;
-  if (!target) return;
-  if (activeLoginSession?.id === target.id) {
-    activeLoginSession = null;
-  }
-  clearTimeout(target.cleanupTimer);
-  try {
-    const ctx = target.page?.context();
-    await target.page?.close().catch(() => {});
-    await ctx?.close().catch(() => {});
-  } catch {
-    // Ignore close errors
-  }
-  chromeSlotManager.releaseSlot(target.slot);
-}
-
-function resetLoginIdleTimer(session: InteractiveLoginSession): void {
-  clearTimeout(session.cleanupTimer);
-  session.lastActivityAt = Date.now();
-  session.cleanupTimer = setTimeout(() => {
-    console.info(`[BotGoogleAuth] Interactive login session ${session.id} timed out after 5m inactivity; releasing slot.`);
-    void cleanupInteractiveLoginSession(session);
-  }, LOGIN_IDLE_TIMEOUT_MS);
-}
-
-export async function startInteractiveGoogleLogin(): Promise<{
-  sessionId: string;
-  url: string;
-  screenshotBase64: string;
-}> {
-  if (activeLoginSession) {
-    await cleanupInteractiveLoginSession(activeLoginSession);
-  }
-
-  if (chromeSlotManager.getActiveSlotCount() >= chromeSlotManager.getSlotCount()) {
-    const busyErr: any = new Error(
-      'Todos los slots del bot están ocupados en reuniones activas. Espera a que termine la llamada actual.'
-    );
-    busyErr.statusCode = 409;
-    throw busyErr;
-  }
-
-  const slot = await chromeSlotManager.acquireSlot();
-  let page: any = null;
-  try {
-    page = await openTemporaryVerificationPage(slot.cdpUrl, null, 'google-auth-interactive-login');
-    await page.goto(
-      'https://accounts.google.com/ServiceLogin?hl=es-MX&continue=https://meet.google.com/?hl%3Des-MX',
-      { waitUntil: 'domcontentloaded', timeout: 25000 }
-    );
-    await page.waitForTimeout(1800);
-
-    const sessionId = crypto.randomBytes(12).toString('hex');
-    const screenshotBuf = await page.screenshot({ type: 'jpeg', quality: 82 });
-
-    const session: InteractiveLoginSession = {
-      id: sessionId,
-      slot,
-      page,
-      lastActivityAt: Date.now(),
-      cleanupTimer: setTimeout(() => {
-        void cleanupInteractiveLoginSession(session);
-      }, LOGIN_IDLE_TIMEOUT_MS),
-    };
-    activeLoginSession = session;
-
-    return {
-      sessionId,
-      url: page.url(),
-      screenshotBase64: screenshotBuf.toString('base64'),
-    };
-  } catch (err) {
-    if (page) {
-      const ctx = page.context();
-      await page.close().catch(() => {});
-      await ctx?.close().catch(() => {});
-    }
-    chromeSlotManager.releaseSlot(slot);
-    throw err;
-  }
-}
-
-export async function getInteractiveGoogleLoginState(sessionId: string): Promise<{
-  status: 'in_progress' | 'completed';
-  url?: string;
-  screenshotBase64?: string;
-  accountName?: string | null;
-  accountEmail?: string | null;
-  encryptedStorageState?: string;
-}> {
-  const session = activeLoginSession;
-  if (!session || session.id !== sessionId) {
-    const err: any = new Error('La sesión interactiva de inicio de sesión expiró o fue cerrada.');
-    err.statusCode = 404;
-    throw err;
-  }
-
-  resetLoginIdleTimer(session);
-  const status = await inspectGoogleMeetAuthPage(session.page);
-
-  if (status.isAuthenticated) {
-    // Capture full storageState (accounts.google.com + .google.com + meet.google.com)
-    const rawState = await session.page.context().storageState();
-    const encryptedStorageState = encryptStorageState(rawState);
-    await cleanupInteractiveLoginSession(session);
-    return {
-      status: 'completed',
-      accountName: status.accountName || 'Cuenta Google Conectada',
-      accountEmail: status.accountEmail,
-      encryptedStorageState,
-    };
-  }
-
-  const screenshotBuf = await session.page.screenshot({ type: 'jpeg', quality: 82 });
-  return {
-    status: 'in_progress',
-    url: status.url,
-    screenshotBase64: screenshotBuf.toString('base64'),
-  };
-}
-
-export async function performInteractiveGoogleLoginAction(
-  sessionId: string,
-  action: { type: 'click' | 'type' | 'key' | 'reload'; x?: number; y?: number; text?: string; key?: string }
-): Promise<ReturnType<typeof getInteractiveGoogleLoginState>> {
-  const session = activeLoginSession;
-  if (!session || session.id !== sessionId) {
-    const err: any = new Error('La sesión interactiva de inicio de sesión expiró o fue cerrada.');
-    err.statusCode = 404;
-    throw err;
-  }
-
-  resetLoginIdleTimer(session);
-  const page = session.page;
-
-  if (action.type === 'click' && typeof action.x === 'number' && typeof action.y === 'number') {
-    const x = Math.max(0, Math.min(1279, Math.round(action.x)));
-    const y = Math.max(0, Math.min(719, Math.round(action.y)));
-    await page.mouse.click(x, y);
-  } else if (action.type === 'type' && typeof action.text === 'string' && action.text.length > 0) {
-    await page.keyboard.type(action.text, { delay: 30 });
-  } else if (action.type === 'key' && typeof action.key === 'string') {
-    const allowedKeys = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'Space']);
-    if (allowedKeys.has(action.key)) {
-      await page.keyboard.press(action.key);
-    }
-  } else if (action.type === 'reload') {
-    await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
-  }
-
-  await page.waitForTimeout(700);
-  return await getInteractiveGoogleLoginState(sessionId);
-}
-
-export async function cancelInteractiveGoogleLogin(sessionId: string): Promise<void> {
-  if (activeLoginSession && activeLoginSession.id === sessionId) {
-    await cleanupInteractiveLoginSession(activeLoginSession);
   }
 }

@@ -62,7 +62,9 @@ async function launchSystemOrBundledBrowser(chromium) {
 }
 
 async function main() {
-  const outputFile = path.resolve(process.cwd(), process.argv[2] || 'bot-session.json');
+  const outputFile = process.argv[2]
+    ? path.resolve(process.cwd(), process.argv[2])
+    : path.resolve(scriptDir, '..', 'bot-session.json');
   const { chromium } = loadPlaywright();
 
   console.log('\n=== Exportador de Sesión Google Meet para RecordingBot ===');

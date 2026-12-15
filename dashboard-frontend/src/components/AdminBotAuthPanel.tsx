@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bot,
@@ -13,15 +13,10 @@ import {
   X,
   KeyRound,
   Terminal,
-  Globe,
+  FileJson,
   Copy,
   Check,
   Loader2,
-  MonitorPlay,
-  Eye,
-  EyeOff,
-  CornerDownLeft,
-  Delete,
 } from 'lucide-react';
 import { AdminBotAuthView, BotGoogleAuthMode } from '../types';
 import { fetchApi } from '../api/client';
@@ -34,20 +29,11 @@ export const AdminBotAuthPanel: React.FC = () => {
   const [verifying, setVerifying] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [guideTab, setGuideTab] = useState<'remote' | 'browser' | 'cli'>('remote');
+  const [guideTab, setGuideTab] = useState<'cli' | 'manual'>('cli');
   const [sessionJsonInput, setSessionJsonInput] = useState('');
   const [accountLabelInput, setAccountLabelInput] = useState('');
   const [savingSession, setSavingSession] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
-
-  // Interactive remote server Chrome login state
-  const [remoteSessionId, setRemoteSessionId] = useState<string | null>(null);
-  const [remoteScreenshot, setRemoteScreenshot] = useState<string | null>(null);
-  const [remoteUrl, setRemoteUrl] = useState<string>('');
-  const [remoteBusy, setRemoteBusy] = useState(false);
-  const [remoteText, setRemoteText] = useState('');
-  const [maskRemoteText, setMaskRemoteText] = useState(false);
-  const remoteBusyRef = useRef(false);
 
   const loadBotAuth = useCallback(async () => {
     setLoading(true);
@@ -65,137 +51,9 @@ export const AdminBotAuthPanel: React.FC = () => {
     void loadBotAuth();
   }, [loadBotAuth]);
 
-  const stopRemoteLogin = useCallback(async (sessionIdToClose?: string | null) => {
-    const id = sessionIdToClose ?? remoteSessionId;
-    setRemoteSessionId(null);
-    setRemoteScreenshot(null);
-    setRemoteUrl('');
-    setRemoteText('');
-    if (id) {
-      await fetchApi(`/api/admin/bot-auth/login/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    }
-  }, [remoteSessionId]);
-
   const closeModalCleanly = () => {
     if (savingSession) return;
-    void stopRemoteLogin();
     setModalOpen(false);
-  };
-
-  // Poll remote browser frame while login session is active
-  useEffect(() => {
-    if (!modalOpen || !remoteSessionId) return;
-    const interval = setInterval(async () => {
-      if (remoteBusyRef.current) return;
-      try {
-        const res = await fetchApi<{
-          status: 'in_progress' | 'completed';
-          url?: string;
-          screenshotBase64?: string;
-          botAuth?: AdminBotAuthView;
-        }>(`/api/admin/bot-auth/login/${encodeURIComponent(remoteSessionId)}/state`);
-
-        if (res.status === 'completed' && res.botAuth) {
-          setBotAuth(res.botAuth);
-          setRemoteSessionId(null);
-          setRemoteScreenshot(null);
-          setRemoteText('');
-          setModalOpen(false);
-          showToast.success(
-            'Cuenta Google conectada',
-            `${res.botAuth.accountName || 'Cuenta del Bot'}${res.botAuth.accountEmail ? ` (${res.botAuth.accountEmail})` : ''} verificada y activa.`
-          );
-          return;
-        }
-        if (res.screenshotBase64) setRemoteScreenshot(res.screenshotBase64);
-        if (res.url) setRemoteUrl(res.url);
-      } catch {
-        // Session ended or busy
-      }
-    }, 1800);
-
-    return () => clearInterval(interval);
-  }, [modalOpen, remoteSessionId]);
-
-  const handleStartRemoteLogin = async () => {
-    setRemoteBusy(true);
-    remoteBusyRef.current = true;
-    try {
-      const res = await fetchApi<{ sessionId: string; url: string; screenshotBase64: string }>(
-        '/api/admin/bot-auth/login/start',
-        { method: 'POST' }
-      );
-      setRemoteSessionId(res.sessionId);
-      setRemoteUrl(res.url);
-      setRemoteScreenshot(res.screenshotBase64);
-    } catch (err: any) {
-      showToast.error('No se pudo abrir Chrome del servidor', err.message || 'Intenta nuevamente.');
-    } finally {
-      setRemoteBusy(false);
-      remoteBusyRef.current = false;
-    }
-  };
-
-  const sendRemoteAction = async (payload: {
-    type: 'click' | 'type' | 'key' | 'reload';
-    x?: number;
-    y?: number;
-    text?: string;
-    key?: string;
-  }) => {
-    if (!remoteSessionId || remoteBusyRef.current) return;
-    setRemoteBusy(true);
-    remoteBusyRef.current = true;
-    try {
-      const res = await fetchApi<{
-        status: 'in_progress' | 'completed';
-        url?: string;
-        screenshotBase64?: string;
-        botAuth?: AdminBotAuthView;
-      }>(`/api/admin/bot-auth/login/${encodeURIComponent(remoteSessionId)}/action`, {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-
-      if (res.status === 'completed' && res.botAuth) {
-        setBotAuth(res.botAuth);
-        setRemoteSessionId(null);
-        setRemoteScreenshot(null);
-        setRemoteText('');
-        setModalOpen(false);
-        showToast.success(
-          'Cuenta Google conectada',
-          `${res.botAuth.accountName || 'Cuenta del Bot'}${res.botAuth.accountEmail ? ` (${res.botAuth.accountEmail})` : ''} verificada y activa.`
-        );
-        return;
-      }
-      if (res.screenshotBase64) setRemoteScreenshot(res.screenshotBase64);
-      if (res.url) setRemoteUrl(res.url);
-    } catch (err: any) {
-      showToast.error('Error en sesión remota', err.message || 'Vuelve a iniciar la sesión.');
-      void stopRemoteLogin();
-    } finally {
-      setRemoteBusy(false);
-      remoteBusyRef.current = false;
-    }
-  };
-
-  const handleScreenClick = (e: React.MouseEvent<HTMLImageElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * 1280);
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * 720);
-    void sendRemoteAction({ type: 'click', x, y });
-  };
-
-  const handleSendRemoteText = async (pressEnter = true) => {
-    if (!remoteText) return;
-    const textToSend = remoteText;
-    setRemoteText('');
-    await sendRemoteAction({ type: 'type', text: textToSend });
-    if (pressEnter) {
-      await sendRemoteAction({ type: 'key', key: 'Enter' });
-    }
   };
 
   const handleModeChange = async (mode: BotGoogleAuthMode) => {
@@ -262,7 +120,7 @@ export const AdminBotAuthPanel: React.FC = () => {
       if (res.verification?.valid) {
         showToast.success('Sesión activa en Google Meet', res.verification.message);
       } else {
-        showToast.error('Sesión expirada', res.verification?.message || 'Usa «Iniciar sesión aquí» para reconectarla.');
+        showToast.error('Sesión expirada', res.verification?.message || 'Genera un nuevo bot-session.json y súbelo nuevamente.');
       }
     } catch (err: any) {
       showToast.error('No se pudo verificar', err.message || 'Error probando sesión en Meet.');
@@ -578,284 +436,139 @@ export const AdminBotAuthPanel: React.FC = () => {
 
               <div className="p-6 space-y-5 overflow-y-auto">
                 {/* Method Selector Tabs */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 gap-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 gap-1">
                   <button
                     type="button"
-                    onClick={() => setGuideTab('remote')}
+                    onClick={() => setGuideTab('cli')}
                     className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      guideTab === 'remote'
+                      guideTab === 'cli'
                         ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
                         : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
-                    <MonitorPlay className="w-3.5 h-3.5" />
-                    <span>Iniciar sesión aquí</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void stopRemoteLogin();
-                      setGuideTab('browser');
-                    }}
-                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      guideTab === 'browser'
-                        ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>Cookies (Extensión)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void stopRemoteLogin();
-                      setGuideTab('cli');
-                    }}
-                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                      guideTab === 'cli'
-                        ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
                     <Terminal className="w-3.5 h-3.5" />
-                    <span>Script (1 comando)</span>
+                    <span>Script local (Recomendado)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGuideTab('manual')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      guideTab === 'manual'
+                        ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-sky-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    <FileJson className="w-3.5 h-3.5" />
+                    <span>Subir storageState.json</span>
                   </button>
                 </div>
 
-                {guideTab === 'remote' ? (
-                  <div className="space-y-4">
-                    <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed">
-                      <strong>Método recomendado:</strong> inicia sesión directamente en el Chrome real del servidor. Google emite las cookies desde la IP del VPS, sin extensiones ni cambios de IP que invaliden la sesión.
-                    </div>
-
-                    {!remoteSessionId ? (
-                      <div className="flex flex-col items-center justify-center py-8 px-4 border-2 border-dashed border-slate-200 dark:border-slate-700 rounded-2xl text-center space-y-3">
-                        <MonitorPlay className="w-9 h-9 text-emerald-500" />
-                        <div className="space-y-1 max-w-md">
-                          <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                            Abrir inicio de sesión de Google en el servidor
-                          </p>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Podrás hacer clic sobre la ventana, escribir correo/contraseña y aprobar 2FA en tu celular. Al entrar a Google Meet se guardará automáticamente.
-                          </p>
-                        </div>
+                <form onSubmit={handleSaveSession} className="space-y-4">
+                  {guideTab === 'cli' ? (
+                    <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-slate-700 dark:text-slate-200 space-y-2.5">
+                      <p className="font-bold text-slate-900 dark:text-slate-100">
+                        Exporta una sesión limpia y aislada en tu PC (compatible con 2FA / Passkeys):
+                      </p>
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 text-slate-100 font-mono text-[11px]">
+                        <span className="truncate">{exportCommand}</span>
                         <button
                           type="button"
-                          disabled={remoteBusy}
-                          onClick={() => void handleStartRemoteLogin()}
-                          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-sm cursor-pointer disabled:opacity-50"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(exportCommand);
+                            setCopiedCmd(true);
+                            setTimeout(() => setCopiedCmd(false), 1800);
+                          }}
+                          className="shrink-0 p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          title="Copiar comando"
                         >
-                          {remoteBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MonitorPlay className="w-4 h-4" />}
-                          <span>{remoteBusy ? 'Iniciando Chrome en VPS...' : 'Abrir pantalla de Google Sign-In'}</span>
+                          {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         </button>
                       </div>
-                    ) : (
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                          <span className="truncate font-mono">{remoteUrl || 'Cargando Google...'}</span>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void sendRemoteAction({ type: 'reload' })}
-                              disabled={remoteBusy}
-                              className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
-                            >
-                              Recargar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void stopRemoteLogin()}
-                              className="px-2 py-1 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
-                            >
-                              Cerrar sesión remota
-                            </button>
-                          </div>
-                        </div>
+                      <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        <li>Abre una terminal en la carpeta del proyecto (<code>RecordingBot</code>) y ejecuta el comando de arriba.</li>
+                        <li>Inicia sesión con la cuenta dedicada del notetaker en la ventana limpia que se abre (tu contraseña nunca se envía al servidor).</li>
+                        <li>Cuando veas la pantalla principal de Google Meet, presiona <strong>ENTER</strong> en la terminal y sube el archivo <code>bot-session.json</code> abajo.</li>
+                      </ol>
+                    </div>
+                  ) : (
+                    <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+                      <p className="font-bold">Usa únicamente un <code>storageState.json</code> completo de Playwright / perfil aislado:</p>
+                      <p className="text-[11px] leading-relaxed">
+                        Evita exportar cookies con extensiones desde tu perfil personal de Chrome: Chrome mezcla las cookies de tu cuenta principal (<code>/u/0/</code>) y las extensiones en <code>meet.google.com</code> no capturan las cookies de <code>accounts.google.com</code> necesarias para refrescar la sesión en Meet.
+                      </p>
+                    </div>
+                  )}
 
-                        <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-950 aspect-video">
-                          {remoteScreenshot && (
-                            <img
-                              src={`data:image/jpeg;base64,${remoteScreenshot}`}
-                              alt="Chrome remoto en el VPS"
-                              onClick={handleScreenClick}
-                              className="w-full h-full object-contain cursor-crosshair select-none"
-                            />
-                          )}
-                          {remoteBusy && (
-                            <div className="absolute top-2 right-2 px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[10px] font-bold flex items-center gap-1.5">
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                              <span>Sincronizando...</span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Text / key input controls */}
-                        <div className="flex flex-col sm:flex-row gap-2">
-                          <div className="relative flex-1">
-                            <input
-                              type={maskRemoteText ? 'password' : 'text'}
-                              value={remoteText}
-                              onChange={(e) => setRemoteText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  void handleSendRemoteText(true);
-                                }
-                              }}
-                              placeholder="Haz clic en el campo de Google arriba, escribe aquí y pulsa Enter..."
-                              className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setMaskRemoteText((prev) => !prev)}
-                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                              title={maskRemoteText ? 'Mostrar texto' : 'Ocultar contraseña'}
-                            >
-                              {maskRemoteText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              disabled={!remoteText || remoteBusy}
-                              onClick={() => void handleSendRemoteText(true)}
-                              className="inline-flex items-center gap-1 px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-                            >
-                              <CornerDownLeft className="w-3.5 h-3.5" />
-                              <span>Enviar + Enter</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={remoteBusy}
-                              onClick={() => void sendRemoteAction({ type: 'key', key: 'Backspace' })}
-                              className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
-                              title="Borrar (Backspace)"
-                            >
-                              <Delete className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={remoteBusy}
-                              onClick={() => void sendRemoteAction({ type: 'key', key: 'Enter' })}
-                              className="px-2.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
-                            >
-                              Enter
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Nombre visible opcional (se detectará el real al verificar)
+                    </label>
+                    <input
+                      type="text"
+                      value={accountLabelInput}
+                      onChange={(e) => setAccountLabelInput(e.target.value)}
+                      placeholder="ej. RecordingBot · Notetaker"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
+                    />
                   </div>
-                ) : (
-                  <form onSubmit={handleSaveSession} className="space-y-4">
-                    {guideTab === 'browser' ? (
-                      <div className="p-4 rounded-2xl bg-sky-500/5 border border-sky-500/20 text-xs text-slate-700 dark:text-slate-300 space-y-1.5">
-                        <p className="font-bold text-slate-900 dark:text-slate-100">Importante al exportar cookies:</p>
-                        <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed">
-                          <li>Abre un <strong>perfil separado de Chrome</strong> donde la cuenta del bot sea la <strong>principal</strong> (sin `/u/1/` o `/u/2/`).</li>
-                          <li>Entra a <strong>https://meet.google.com</strong>, exporta con <strong>Cookie-Editor -&gt; Export As: JSON</strong> y pégalo abajo.</li>
-                          <li>Nota: Google puede invalidar cookies movidas entre distinta IP/país; si falla, usa la pestaña <strong>Iniciar sesión aquí</strong>.</li>
-                        </ol>
-                      </div>
-                    ) : (
-                      <div className="p-4 rounded-2xl bg-indigo-500/5 border border-indigo-500/20 text-xs text-slate-700 dark:text-slate-300 space-y-2.5">
-                        <p className="font-bold text-slate-900 dark:text-slate-100">
-                          Ejecuta en la carpeta del proyecto (PowerShell / Terminal):
-                        </p>
-                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 text-slate-100 font-mono text-[11px]">
-                          <span className="truncate">{exportCommand}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(exportCommand);
-                              setCopiedCmd(true);
-                              setTimeout(() => setCopiedCmd(false), 1800);
-                            }}
-                            className="shrink-0 p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                            title="Copiar comando"
-                          >
-                            {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                          </button>
-                        </div>
-                        <p className="text-[11px] leading-relaxed">
-                          Inicia sesión en Google Meet dentro de la ventana que se abre; el script guardará el archivo <code>bot-session.json</code> para subirlo abajo.
-                        </p>
-                      </div>
-                    )}
 
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                        Nombre visible opcional (se detectará el real al verificar)
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        JSON de sesión (<code>bot-session.json</code> / <code>storageState.json</code>)
                       </label>
-                      <input
-                        type="text"
-                        value={accountLabelInput}
-                        onChange={(e) => setAccountLabelInput(e.target.value)}
-                        placeholder="ej. RecordingBot · Notetaker"
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
-                      />
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
+                        <Upload className="w-3 h-3" />
+                        <span>Cargar archivo .json</span>
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleFileUpload(file);
+                          }}
+                        />
+                      </label>
                     </div>
+                    <textarea
+                      rows={5}
+                      value={sessionJsonInput}
+                      onChange={(e) => setSessionJsonInput(e.target.value)}
+                      placeholder='Pega aquí el contenido de bot-session.json ({ "cookies": [...] })'
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
+                      required
+                    />
+                  </div>
 
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                          JSON de sesión (`storageState.json` o cookies exportadas)
-                        </label>
-                        <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer">
-                          <Upload className="w-3 h-3" />
-                          <span>Cargar archivo .json</span>
-                          <input
-                            type="file"
-                            accept=".json,application/json"
-                            className="hidden"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) handleFileUpload(file);
-                            }}
-                          />
-                        </label>
-                      </div>
-                      <textarea
-                        rows={5}
-                        value={sessionJsonInput}
-                        onChange={(e) => setSessionJsonInput(e.target.value)}
-                        placeholder='Pega aquí el contenido JSON ({ "cookies": [...] } o [ { "name": "SID", ... } ])'
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
-                        required
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-                      <button
-                        type="button"
-                        disabled={savingSession}
-                        onClick={closeModalCleanly}
-                        className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        Cancelar
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={savingSession || !sessionJsonInput.trim()}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white shadow-sm shadow-sky-600/20 disabled:opacity-50 cursor-pointer"
-                      >
-                        {savingSession ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>Guardando y probando en Meet...</span>
-                          </>
-                        ) : (
-                          <>
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Guardar y Probar en Meet</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </form>
-                )}
+                  <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      disabled={savingSession}
+                      onClick={closeModalCleanly}
+                      className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingSession || !sessionJsonInput.trim()}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white shadow-sm shadow-sky-600/20 disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingSession ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Guardando y probando en Meet...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Guardar y Probar en Meet</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
               </div>
             </div>
           </div>,

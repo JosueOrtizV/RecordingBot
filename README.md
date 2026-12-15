@@ -209,11 +209,11 @@ RecordingBot is built with strict adherence to privacy and data protection princ
 
 By default, RecordingBot joins Google Meet calls as an anonymous guest using each user's custom bot name. Because Google Meet sometimes delays or blocks anonymous guests from datacenter IPs, administrators can connect a dedicated Google account directly from **Admin → Gestión de Usuarios → Cuenta de Google del Bot**:
 
-1. Sign in to `https://meet.google.com` with your dedicated notetaker Google account (using either a browser cookie JSON export or the helper script below).
-2. Run locally (compatible with 2FA / Passkeys):
+1. Run the isolated local session exporter (compatible with 2FA / Passkeys and never sends passwords to your server or mixes personal Chrome profiles):
    ```bash
    node scripts/export-bot-session.mjs
    ```
+2. Sign in to Google Meet with your dedicated notetaker account inside the clean Chrome window that opens, then press **ENTER** in the terminal to generate `bot-session.json`.
 3. Upload or paste the generated `bot-session.json` inside **Admin → Conectar Cuenta Google** and click **Guardar y Probar en Meet**.
 4. Switch globally between **Con Cuenta Google** and **Sin Cuenta (Invitado)** at any time, keeping **automatic bidirectional fallback** enabled so meetings still get recorded if either method hits a restriction.
 
